@@ -9,6 +9,12 @@ class HelpDesk {
         $this->pdo = $pdo;
     }
 
+    private function ticketExists(int $id): bool {
+        $stmt = $this->pdo->prepare("SELECT 1 FROM tickets WHERE id = :id");
+        $stmt->execute([':id' => $id]);
+        return (bool)$stmt->fetchColumn();
+    }
+
     public function addTicket(Ticket $ticket): void {
         $isUrgent = $ticket instanceof UrgentTicket ? 1 : 0;
         $sla = $ticket instanceof UrgentTicket ? $ticket->getSlaHours() : null;
@@ -111,17 +117,27 @@ class HelpDesk {
         return $tickets;
     }
 
-    public function updateStatus(int $id, string $status): void {
+    public function updateStatus(int $id, string $status): bool {
+        if (!$this->ticketExists($id)) {
+            return false;
+        }
+
         $stmt = $this->pdo->prepare("UPDATE tickets SET status = :status WHERE id = :id");
         $stmt->execute([':status' => $status, ':id' => $id]);
+        return true;
     }
 
-    public function deleteTicket(int $id): void {
+    public function deleteTicket(int $id): bool {
         $stmt = $this->pdo->prepare("DELETE FROM tickets WHERE id = :id");
         $stmt->execute([':id' => $id]);
+        return $stmt->rowCount() > 0;
     }
 
-    public function updateTicket(int $id, string $subject, string $description, string $priority, int $isUrgent, ?int $slaHours): void {
+    public function updateTicket(int $id, string $subject, string $description, string $priority, int $isUrgent, ?int $slaHours): bool {
+        if (!$this->ticketExists($id)) {
+            return false;
+        }
+
         $stmt = $this->pdo->prepare("UPDATE tickets SET subject = :sub, description = :desc, priority = :pri, is_urgent = :is_urg, sla_hours = :sla WHERE id = :id");
         $stmt->execute([
             ':sub' => $subject,
@@ -131,6 +147,7 @@ class HelpDesk {
             ':sla' => $slaHours,
             ':id' => $id
         ]);
+        return true;
     }
 
     public function getTicketById(int $id): ?array {
@@ -141,4 +158,3 @@ class HelpDesk {
         return $ticket ?: null;
     }
 }
-?>

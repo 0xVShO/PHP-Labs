@@ -1,11 +1,12 @@
 <?php
+ini_set('display_errors', '0');
+header('Content-Type: application/json; charset=utf-8');
+
 require_once '../db.php';
 require_once '../lib/functions.php';
 require_once '../classes/Ticket.php';
 require_once '../classes/UrgentTicket.php';
 require_once '../classes/HelpDesk.php';
-
-header('Content-Type: application/json; charset=utf-8');
 
 try {
     $manager = new HelpDesk($pdo);
@@ -39,5 +40,5 @@ try {
 } catch (Throwable $e) {
     error_log("API List Error: " . $e->getMessage());
     http_response_code(500);
-    echo json_encode(['error' => 'Помилка сервера при завантаженні списку.']);
+    echo json_encode(['error' => 'Помилка сервера при завантаженні списку.'], JSON_UNESCAPED_UNICODE);
 }

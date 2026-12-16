@@ -1,18 +1,17 @@
 <?php
-require_once '../db.php'; 
+ini_set('display_errors', '0');
+header('Content-Type: application/json; charset=utf-8');
+
+require_once '../db.php';
 require_once '../classes/Ticket.php';
 require_once '../classes/UrgentTicket.php';
 require_once '../classes/HelpDesk.php';
 
-header('Content-Type: application/json; charset=utf-8');
-
 if ($_SERVER['REQUEST_METHOD'] !== 'POST') {
     http_response_code(405);
-    echo json_encode(['error' => 'Метод не дозволено.']);
+    echo json_encode(['success' => false, 'error' => 'Метод не дозволено.'], JSON_UNESCAPED_UNICODE);
     exit;
 }
-
-$manager = new HelpDesk($pdo);
 
 $subject = $_POST['subject'] ?? '';
 $description = $_POST['description'] ?? '';
@@ -21,7 +20,7 @@ $slaHours = isset($_POST['sla_hours']) ? (int)$_POST['sla_hours'] : 24;
 
 if (!is_string($subject) || !is_string($description) || !is_string($priority)) {
     http_response_code(400);
-    echo json_encode(['success' => false, 'errors' => ['Некоректний формат даних.']]);
+    echo json_encode(['success' => false, 'errors' => ['Некоректний формат даних.']], JSON_UNESCAPED_UNICODE);
     exit;
 }
 
@@ -30,15 +29,15 @@ $description = trim($description);
 
 $errors = [];
 
-if (mb_strlen($subject) < 3) {
-    $errors[] = "Назва має містити не менше 3 символів.";
+if (mb_strlen($subject) < 3 || mb_strlen($subject) > 255) {
+    $errors[] = "Назва має бути від 3 до 255 символів.";
 }
 
 if (mb_strlen($description) < 15 || mb_strlen($description) > 500) {
     $errors[] = "Опис має бути від 15 до 500 символів.";
 }
 
-if (!in_array($priority, ['high', 'medium', 'low'])) {
+if (!in_array($priority, ['high', 'medium', 'low'], true)) {
     $errors[] = "Недопустимий рівень пріоритету.";
 }
 
@@ -48,11 +47,13 @@ if ($priority === 'high' && ($slaHours < 1 || $slaHours > 72)) {
 
 if (!empty($errors)) {
     http_response_code(400);
-    echo json_encode(['success' => false, 'errors' => $errors]);
+    echo json_encode(['success' => false, 'errors' => $errors], JSON_UNESCAPED_UNICODE);
     exit;
 }
 
 try {
+    $manager = new HelpDesk($pdo);
+
     if ($priority === 'high') {
         $ticket = new UrgentTicket($subject, $priority, 'open', $description, $slaHours, 'now');
     } else {
@@ -62,9 +63,9 @@ try {
     $manager->addTicket($ticket);
 
     http_response_code(201);
-    echo json_encode(['success' => true, 'message' => 'Тікет успішно створено!']);
+    echo json_encode(['success' => true, 'message' => 'Тікет успішно створено!'], JSON_UNESCAPED_UNICODE);
 } catch (Throwable $e) {
     error_log("DB Error: " . $e->getMessage());
     http_response_code(500);
-    echo json_encode(['success' => false, 'error' => 'Помилка сервера. Спробуйте пізніше.']);
+    echo json_encode(['success' => false, 'error' => 'Помилка сервера. Спробуйте пізніше.'], JSON_UNESCAPED_UNICODE);
 }

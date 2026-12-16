@@ -33,10 +33,10 @@
                 <input type="hidden" name="ticket_id" id="ticket_id" value="">
                 
                 <label for="subject">Тема тікета:</label>
-                <input type="text" id="subject" name="subject" required minlength="3" placeholder="Введіть тему тікету">
+                <input type="text" id="subject" name="subject" required minlength="3" maxlength="255" placeholder="Введіть тему тікету">
 
                 <label for="description">Опис проблеми:</label>
-                <textarea id="description" name="description" required minlength="15" placeholder="Детально опишіть суть проблеми (мінімум 15 символів)..."></textarea>
+                <textarea id="description" name="description" required minlength="15" maxlength="500" placeholder="Детально опишіть суть проблеми (мінімум 15 символів)..."></textarea>
 
                 <label for="priority">Пріоритет:</label>
                 <select id="priority" name="priority">
