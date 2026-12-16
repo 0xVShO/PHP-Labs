@@ -1,4 +1,4 @@
-# Порівняння роботи ДО і ПІЛСЯ оптимізації
+# Порівняння роботи ДО і ПІСЛЯ оптимізації
 
 <details>
 <summary>Код початкової версії <code>api.php</code> :</summary>
@@ -195,7 +195,7 @@ if ($method === 'GET') {
             echo json_encode(['success' => false, 'error' => $e->getMessage()]);
         }
     } elseif ($action === 'delete') {
-         $ticketId = (int)$id;
+        $ticketId = (int)$id;
 
         if ($ticketId <= 0) {
             http_response_code(400);
@@ -257,12 +257,12 @@ if ($method === 'GET') {
 
 ---
 
-Команда для тестування:
+Команда для тестування (на однаковому наборі даних — 105 відкритих тікетів, `status=open`):
 ```bash
-docker exec -it phpprojects-php-server-1 ab -n 200 -c 20 "http://localhost/Computer%20Workshop%207/api.php?resource=tickets"
+docker exec -it phpprojects-php-server-1 ab -n 200 -c 20 "http://localhost/Computer%20Workshop%207/api.php?resource=tickets&status=open"
 ```
 
-Результати виконання команди тестування для початкової версії `api.php`:
+Результати виконання команди тестування для початкової версії `api.php` (ДО оптимізації):
 
 ```bash
 This is ApacheBench, Version 2.3 <$Revision: 1934973 $>
@@ -279,37 +279,37 @@ Server Software:        Apache/2.4.68
 Server Hostname:        localhost
 Server Port:            80
 
-Document Path:          /Computer%20Workshop%207/api.php?resource=tickets
-Document Length:        1032 bytes
+Document Path:          /Computer%20Workshop%207/api.php?resource=tickets&status=open
+Document Length:        34881 bytes
 
 Concurrency Level:      20
-Time taken for tests:   0.163 seconds
+Time taken for tests:   0.630 seconds
 Complete requests:      200
 Failed requests:        0
-Total transferred:      246800 bytes
-HTML transferred:       206400 bytes
-Requests per second:    1229.33 [#/sec] (mean)
-Time per request:       16.269 [ms] (mean)
-Time per request:       0.813 [ms] (mean, across all concurrent requests)
-Transfer rate:          1481.44 [Kbytes/sec] received
+Total transferred:      7030780 bytes
+HTML transferred:       6976200 bytes
+Requests per second:    317.38 [#/sec] (mean)
+Time per request:       63.015 [ms] (mean)
+Time per request:       3.151 [ms] (mean, across all concurrent requests)
+Transfer rate:          10895.81 [Kbytes/sec] received
 
 Connection Times (ms)
               min  mean[+/-sd] median   max
-Connect:        0    0   0.2      0       1
-Processing:     7   13   2.5     13      26
-Waiting:        7   13   2.5     13      25
-Total:          8   13   2.5     13      26
+Connect:        0    0   0.4      0       2
+Processing:    29   46  15.1     41     155
+Waiting:       29   46  15.0     41     151
+Total:         29   47  15.3     42     155
 
 Percentage of the requests served within a certain time (ms)
-  50%     13
-  66%     14
-  75%     14
-  80%     15
-  90%     16
-  95%     17
-  98%     20
-  99%     21
- 100%     26 (longest request)
+  50%     42
+  66%     50
+  75%     53
+  80%     55
+  90%     59
+  95%     79
+  98%     97
+  99%     98
+ 100%    155 (longest request)
 ```
 
 ---
@@ -319,17 +319,11 @@ Percentage of the requests served within a certain time (ms)
 
 ```php
 <?php
+ini_set('display_errors', '0');
+header('Content-Type: application/json; charset=utf-8');
+
 $startTime = microtime(true);
 $startMemory = memory_get_peak_usage(true);
-$sqlQueryCount = 0;
-
-function executeQuery($pdo, $sql, $params = []) {
-    global $sqlQueryCount;
-    $sqlQueryCount++;
-    $stmt = $pdo->prepare($sql);
-    $stmt->execute($params);
-    return $stmt;
-}
 
 require_once './db.php';
 require_once './lib/functions.php';
@@ -337,10 +331,8 @@ require_once './classes/Ticket.php';
 require_once './classes/UrgentTicket.php';
 require_once './classes/HelpDesk.php';
 
-header('Content-Type: application/json; charset=utf-8');
-
-function sendDebugHeaders($source) {
-    global $startTime, $startMemory, $sqlQueryCount;
+function sendDebugHeaders(string $source, int $sqlQueryCount): void {
+    global $startTime, $startMemory;
     $timeMs = round((microtime(true) - $startTime) * 1000, 2);
     $memKb = round((memory_get_peak_usage(true) - $startMemory) / 1024, 2);
     header("X-Debug-Source: $source");
@@ -354,147 +346,115 @@ $resource = $_GET['resource'] ?? null;
 $id = $_GET['id'] ?? $_POST['ticket_id'] ?? null;
 $action = $_GET['action'] ?? $_POST['action'] ?? null;
 
-$cacheFile = __DIR__ . '/cache_tickets.json';
-$cacheTTL = 60;
-
 if ($resource !== 'tickets') {
     http_response_code(404);
-    echo json_encode(['success' => false, 'error' => 'Ресурс не знайдено']);
+    echo json_encode(['success' => false, 'error' => 'Ресурс не знайдено'], JSON_UNESCAPED_UNICODE);
     exit;
 }
 
+$formatTicket = function (Ticket $t): array {
+    return [
+        'id' => $t->getId(),
+        'subject' => $t->getSubject(),
+        'priority' => $t->getPriority(),
+        'status' => $t->getStatus(),
+        'description' => $t->getDescription(),
+        'is_urgent' => $t instanceof UrgentTicket,
+        'sla_hours' => $t instanceof UrgentTicket ? $t->getSlaHours() : null,
+        'created_at' => $t->getCreatedAt()->format('Y-m-d H:i:s'),
+        'is_overdue' => function_exists('isOverdue') ? isOverdue($t) : false,
+        'priority_count' => $t->getPriorityCount(),
+    ];
+};
+
 try {
+    $manager = new HelpDesk($pdo);
+
     if ($method === 'GET') {
-        if ($id) {
-            $id = (int)$id;
-            if ($id <= 0) {
+        if (isset($_GET['id'])) {
+            $ticketId = (int)$_GET['id'];
+            if ($ticketId <= 0) {
                 http_response_code(400);
-                echo json_encode(['error' => 'Некоректний ID.']);
+                echo json_encode(['success' => false, 'error' => 'Некоректний ID.'], JSON_UNESCAPED_UNICODE);
                 exit;
             }
-            $stmt = executeQuery($pdo, "SELECT id, subject, description, priority, sla_hours, status, created_at FROM tickets WHERE id = :id", [':id' => $id]);
-            $ticket = $stmt->fetch(PDO::FETCH_ASSOC);
+
+            $ticket = $manager->findById($ticketId);
+            sendDebugHeaders($manager->getLastSource(), $manager->getQueryCount());
 
             if ($ticket) {
-                echo json_encode($ticket);
+                http_response_code(200);
+                echo json_encode($formatTicket($ticket), JSON_UNESCAPED_UNICODE);
             } else {
                 http_response_code(404);
-                echo json_encode(['error' => 'Тікет не знайдено.']);
+                echo json_encode(['success' => false, 'error' => 'Тікет не знайдено.'], JSON_UNESCAPED_UNICODE);
             }
         } else {
             $statusFilter = $_GET['status'] ?? '';
-            $cacheKey = $statusFilter ?: 'all';
-            
-            // Перевірка кешу (Лаба 7)
-            if (file_exists($cacheFile) && (time() - filemtime($cacheFile)) < $cacheTTL) {
-                $cacheData = json_decode(file_get_contents($cacheFile), true);
-                if (isset($cacheData[$cacheKey])) {
-                    sendDebugHeaders('cache');
-                    http_response_code(200);
-                    echo json_encode($cacheData[$cacheKey], JSON_UNESCAPED_UNICODE);
-                    exit;
-                }
+
+            if ($statusFilter === 'open') {
+                // Кешується виключно openTickets()
+                $tickets = $manager->openTickets();
+            } elseif ($statusFilter === 'closed') {
+                $tickets = $manager->closedTickets();
+            } elseif ($statusFilter === 'in_progress') {
+                $tickets = $manager->inProgressTickets();
+            } elseif (is_string($statusFilter) && $statusFilter !== '') {
+                $tickets = $manager->searchByStatus($statusFilter);
+            } else {
+                $tickets = $manager->getAllTickets();
             }
 
-            $sql = "SELECT t.*, pc.priority_count 
-                    FROM tickets t
-                    LEFT JOIN (
-                        SELECT priority, COUNT(*) as priority_count 
-                        FROM tickets 
-                        GROUP BY priority
-                    ) pc ON t.priority = pc.priority";
-            
-            $params = [];
-            if ($statusFilter) {
-                $sql .= " WHERE t.status = :status";
-                $params[':status'] = $statusFilter;
-            }
-            $sql .= " ORDER BY t.id DESC";
+            $response = array_map($formatTicket, $tickets);
 
-            $stmt = executeQuery($pdo, $sql, $params);
-            $ticketsRaw = $stmt->fetchAll(PDO::FETCH_ASSOC);
-
-            $response = array_map(function($row) {
-                $isUrgent = ($row['priority'] === 'high');
-                $isOverdue = false;
-                if ($isUrgent && !empty($row['sla_hours'])) {
-                    $createdAt = new DateTime($row['created_at']);
-                    $limit = clone $createdAt;
-                    $limit->modify("+{$row['sla_hours']} hours");
-                    $isOverdue = (new DateTime()) > $limit;
-                }
-                return [
-                    'id' => $row['id'],
-                    'subject' => $row['subject'],
-                    'priority' => $row['priority'],
-                    'status' => $row['status'],
-                    'description' => $row['description'],
-                    'is_urgent' => $isUrgent,
-                    'sla_hours' => $row['sla_hours'],
-                    'created_at' => $row['created_at'],
-                    'is_overdue' => $isOverdue,
-                    'priority_count' => $row['priority_count']
-                ];
-            }, $ticketsRaw);
-
-            $cacheData = file_exists($cacheFile) ? json_decode(file_get_contents($cacheFile), true) : [];
-            $cacheData[$cacheKey] = $response;
-            file_put_contents($cacheFile, json_encode($cacheData));
-
-            sendDebugHeaders('database');
+            sendDebugHeaders($manager->getLastSource(), $manager->getQueryCount());
             http_response_code(200);
             echo json_encode($response, JSON_UNESCAPED_UNICODE);
         }
     } elseif ($method === 'POST') {
-        
-        if (file_exists($cacheFile)) {
-            unlink($cacheFile);
-        }
-
         if ($action === 'close') {
             $ticketId = (int)$id;
             if ($ticketId <= 0) {
                 http_response_code(400);
-                echo json_encode(['success' => false, 'error' => 'Некоректний ID.']);
+                echo json_encode(['success' => false, 'error' => 'Некоректний ID.'], JSON_UNESCAPED_UNICODE);
                 exit;
             }
-            
-            $stmt = $pdo->prepare("UPDATE tickets SET status = 'closed' WHERE id = :id");
-            $stmt->execute([':id' => $ticketId]);
-            
-            if ($stmt->rowCount() === 0) {
+
+            if (!$manager->updateStatus($ticketId, 'closed')) {
                 http_response_code(404);
-                echo json_encode(['success' => false, 'error' => 'Тікет не знайдено.']);
+                echo json_encode(['success' => false, 'error' => 'Тікет не знайдено.'], JSON_UNESCAPED_UNICODE);
                 exit;
             }
-            
+
             http_response_code(200);
-            echo json_encode(['success' => true]);
-            
+            echo json_encode(['success' => true], JSON_UNESCAPED_UNICODE);
         } elseif ($action === 'update_status') {
             $ticketId = (int)$id;
             $newStatus = $_POST['status'] ?? '';
 
-            if ($ticketId <= 0 || !is_string($newStatus) || !in_array($newStatus, ['open', 'in_progress', 'closed'])) {
+            if ($ticketId <= 0 || !is_string($newStatus) || !in_array($newStatus, ['open', 'in_progress', 'closed'], true)) {
                 http_response_code(400);
-                echo json_encode(['success' => false, 'error' => 'Некоректні дані.']);
+                echo json_encode(['success' => false, 'error' => 'Некоректні дані.'], JSON_UNESCAPED_UNICODE);
                 exit;
             }
-            
-            $stmt = $pdo->prepare("UPDATE tickets SET status = :status WHERE id = :id");
-            $stmt->execute([':status' => $newStatus, ':id' => $ticketId]);
-            
+
+            if (!$manager->updateStatus($ticketId, $newStatus)) {
+                http_response_code(404);
+                echo json_encode(['success' => false, 'error' => 'Тікет не знайдено.'], JSON_UNESCAPED_UNICODE);
+                exit;
+            }
+
             http_response_code(200);
-            echo json_encode(['success' => true]);
-            
+            echo json_encode(['success' => true], JSON_UNESCAPED_UNICODE);
         } elseif ($action === 'update') {
             $ticketId = (int)$id;
             $subjectRaw = $_POST['subject'] ?? '';
             $descriptionRaw = $_POST['description'] ?? '';
             $priorityRaw = $_POST['priority'] ?? '';
+
             if (!is_string($subjectRaw) || !is_string($descriptionRaw) || !is_string($priorityRaw)) {
                 http_response_code(400);
-                echo json_encode(['success' => false, 'errors' => ['Некоректний формат даних.']]);
+                echo json_encode(['success' => false, 'errors' => ['Некоректний формат даних.']], JSON_UNESCAPED_UNICODE);
                 exit;
             }
 
@@ -507,55 +467,49 @@ try {
 
             $errors = [];
             if ($ticketId <= 0) $errors[] = "Помилка ідентифікації тікета.";
-            if (mb_strlen($subject) < 3) $errors[] = "Назва має містити не менше 3 символів.";
+            if (mb_strlen($subject) < 3 || mb_strlen($subject) > 255) $errors[] = "Назва має бути від 3 до 255 символів.";
             if (mb_strlen($description) < 15 || mb_strlen($description) > 500) $errors[] = "Опис має бути від 15 до 500 символів.";
-            if (!in_array($priority, ['high', 'medium', 'low'])) $errors[] = "Недопустимий рівень пріоритету.";
+            if (!in_array($priority, ['high', 'medium', 'low'], true)) $errors[] = "Недопустимий рівень пріоритету.";
             if ($priority === 'high' && ($slaHours < 1 || $slaHours > 72)) $errors[] = "SLA має бути в межах від 1 до 72 годин.";
 
             if (!empty($errors)) {
                 http_response_code(400);
-                echo json_encode(['success' => false, 'errors' => $errors]);
+                echo json_encode(['success' => false, 'errors' => $errors], JSON_UNESCAPED_UNICODE);
                 exit;
             }
-            
-            $stmt = $pdo->prepare("UPDATE tickets SET subject = :sub, description = :desc, priority = :pri, is_urgent = :is_urg, sla_hours = :sla WHERE id = :id");
-            $stmt->execute([
-                ':sub' => $subject,
-                ':desc' => $description,
-                ':pri' => $priority,
-                ':is_urg' => $isUrgent,
-                ':sla' => $sla,
-                ':id' => $ticketId
-            ]);
-            
+
+            if (!$manager->updateTicket($ticketId, $subject, $description, $priority, $isUrgent, $sla)) {
+                http_response_code(404);
+                echo json_encode(['success' => false, 'error' => 'Тікет не знайдено.'], JSON_UNESCAPED_UNICODE);
+                exit;
+            }
+
             http_response_code(200);
-            echo json_encode(['success' => true]);
-            
+            echo json_encode(['success' => true], JSON_UNESCAPED_UNICODE);
         } elseif ($action === 'delete') {
             $ticketId = (int)$id;
-
             if ($ticketId <= 0) {
                 http_response_code(400);
-                echo json_encode(['success' => false, 'error' => 'Некоректний ID тікета.']);
+                echo json_encode(['success' => false, 'error' => 'Некоректний ID тікета.'], JSON_UNESCAPED_UNICODE);
                 exit;
             }
-            
-            $stmt = $pdo->prepare("DELETE FROM tickets WHERE id = :id");
-            $stmt->execute([':id' => $ticketId]);
-            
+
+            if (!$manager->deleteTicket($ticketId)) {
+                http_response_code(404);
+                echo json_encode(['success' => false, 'error' => 'Тікет не знайдено.'], JSON_UNESCAPED_UNICODE);
+                exit;
+            }
+
             http_response_code(200);
-            echo json_encode(['success' => true]);
-            
-        } else {
-            $manager = new HelpDesk($pdo);
-            
+            echo json_encode(['success' => true], JSON_UNESCAPED_UNICODE);
+        } elseif ($action === null || $action === '') {
             $subjectRaw = $_POST['subject'] ?? '';
             $descriptionRaw = $_POST['description'] ?? '';
             $priorityRaw = $_POST['priority'] ?? '';
 
             if (!is_string($subjectRaw) || !is_string($descriptionRaw) || !is_string($priorityRaw)) {
                 http_response_code(400);
-                echo json_encode(['success' => false, 'errors' => ['Некоректний формат даних.']]);
+                echo json_encode(['success' => false, 'errors' => ['Некоректний формат даних.']], JSON_UNESCAPED_UNICODE);
                 exit;
             }
 
@@ -565,43 +519,46 @@ try {
             $slaHours = isset($_POST['sla_hours']) ? (int)$_POST['sla_hours'] : 24;
 
             $errors = [];
-            if (mb_strlen($subject) < 3) $errors[] = "Назва має містити не менше 3 символів.";
+            if (mb_strlen($subject) < 3 || mb_strlen($subject) > 255) $errors[] = "Назва має бути від 3 до 255 символів.";
             if (mb_strlen($description) < 15 || mb_strlen($description) > 500) $errors[] = "Опис має бути від 15 до 500 символів.";
-            if (!in_array($priority, ['high', 'medium', 'low'])) $errors[] = "Недопустимий рівень пріоритету.";
+            if (!in_array($priority, ['high', 'medium', 'low'], true)) $errors[] = "Недопустимий рівень пріоритету.";
             if ($priority === 'high' && ($slaHours < 1 || $slaHours > 72)) $errors[] = "SLA має бути в межах від 1 до 72 годин.";
 
             if (!empty($errors)) {
                 http_response_code(400);
-                echo json_encode(['success' => false, 'errors' => $errors]);
+                echo json_encode(['success' => false, 'errors' => $errors], JSON_UNESCAPED_UNICODE);
                 exit;
             }
-            
+
             if ($priority === 'high') {
                 $ticket = new UrgentTicket($subject, $priority, 'open', $description, $slaHours, 'now');
             } else {
                 $ticket = new Ticket($subject, $priority, 'open', $description, 'now');
             }
-            
+
             $manager->addTicket($ticket);
-            
+
             http_response_code(201);
-            echo json_encode(['success' => true, 'message' => 'Тікет успішно створено!']);
+            echo json_encode(['success' => true, 'message' => 'Тікет успішно створено!'], JSON_UNESCAPED_UNICODE);
+        } else {
+            http_response_code(400);
+            echo json_encode(['success' => false, 'error' => 'Невідома дія.'], JSON_UNESCAPED_UNICODE);
         }
     } else {
         http_response_code(405);
-        echo json_encode(['error' => 'Метод не дозволено.']);
+        echo json_encode(['success' => false, 'error' => 'Метод не дозволено.'], JSON_UNESCAPED_UNICODE);
     }
 } catch (Throwable $e) {
     error_log("API Error: " . $e->getMessage());
     http_response_code(500);
-    echo json_encode(['success' => false, 'error' => 'Внутрішня помилка сервера. Спробуйте пізніше.']);
+    echo json_encode(['success' => false, 'error' => 'Внутрішня помилка сервера. Спробуйте пізніше.'], JSON_UNESCAPED_UNICODE);
 }
 ```
 </details>
 
 ---
 
-Результати виконання команди тестування для нової версії `api.php`:
+Результати виконання команди тестування для нової версії `api.php` (ПІСЛЯ оптимізації, той самий набір із 105 відкритих тікетів):
 ```bash
 This is ApacheBench, Version 2.3 <$Revision: 1934973 $>
 Copyright 1996 Adam Twiss, Zeus Technology Ltd, http://www.zeustech.net/
@@ -617,41 +574,123 @@ Server Software:        Apache/2.4.68
 Server Hostname:        localhost
 Server Port:            80
 
-Document Path:          /Computer%20Workshop%207/api.php?resource=tickets
-Document Length:        35141 bytes
+Document Path:          /Computer%20Workshop%207/api.php?resource=tickets&status=open
+Document Length:        34881 bytes
 
 Concurrency Level:      20
-Time taken for tests:   0.221 seconds
+Time taken for tests:   0.224 seconds
 Complete requests:      200
 Failed requests:        0
-Total transferred:      7082587 bytes
-HTML transferred:       7028200 bytes
-Requests per second:    905.17 [#/sec] (mean)
-Time per request:       22.095 [ms] (mean)
-Time per request:       1.105 [ms] (mean, across all concurrent requests)
-Transfer rate:          31303.58 [Kbytes/sec] received
+Total transferred:      7030581 bytes
+HTML transferred:       6976200 bytes
+Requests per second:    893.40 [#/sec] (mean)
+Time per request:       22.387 [ms] (mean)
+Time per request:       1.119 [ms] (mean, across all concurrent requests)
+Transfer rate:          30669.38 [Kbytes/sec] received
 
 Connection Times (ms)
               min  mean[+/-sd] median   max
-Connect:        0    0   0.2      0       1
-Processing:     8   20   4.1     19      28
-Waiting:        8   19   4.1     19      28
-Total:          9   20   4.0     19      28
+Connect:        0    0   0.3      0       1
+Processing:     9   16   4.6     15      61
+Waiting:        7   15   4.6     15      59
+Total:         10   16   4.6     15      61
 
 Percentage of the requests served within a certain time (ms)
-  50%     19
-  66%     22
-  75%     23
-  80%     24
-  90%     25
-  95%     26
-  98%     27
-  99%     27
- 100%     28 (longest request)
+  50%     15
+  66%     16
+  75%     18
+  80%     19
+  90%     20
+  95%     22
+  98%     24
+  99%     32
+ 100%     61 (longest request)
 ```
 
-- Час / RPS до: 1229.33 req/s, ~16.269 ms
-- Час / RPS після: 905.17 req/s, ~22.095 ms
+---
+
+### Підтвердження усунення N+1 (лічильник SQL-запитів на однакових даних)
+
+Команда для тестування (`benchmark.php`):
+```bash
+docker exec -it phpprojects-php-server-1 php "/var/www/html/Computer Workshop 7/benchmark.php" --seed=300
+```
+
+Результати заміру кількості SQL-запитів та часу виконання:
+
+| Варіант | Кількість тікетів | SQL-запитів | Джерело | Час (мс) |
+|---|---:|---:|---|---:|
+| ДО (N+1) | 105 | 106 | database | 38.51 |
+| ПІСЛЯ (JOIN + індекси, холодний кеш) | 105 | 1 | database | 6.08 |
+| ПІСЛЯ (`openTickets()` з кешу) | 105 | 0 | cache | 0.32 |
+
+Перевірка HTTP-заголовків (`X-Debug-SQL-Queries` та `X-Debug-Source`):
+```bash
+# 1. GET api.php?resource=tickets&status=open (холодний кеш)
+X-Debug-Source: database
+X-Debug-Time-ms: 22.07
+X-Debug-Memory-kb: 0
+X-Debug-SQL-Queries: 1
+
+# 2. GET api.php?resource=tickets&status=open (теплий кеш)
+X-Debug-Source: cache
+X-Debug-Time-ms: 2.08
+X-Debug-Memory-kb: 0
+X-Debug-SQL-Queries: 0
+
+# 3. GET api.php?resource=tickets&status=closed (без кешування)
+X-Debug-Source: database
+X-Debug-Time-ms: 25.42
+X-Debug-Memory-kb: 0
+X-Debug-SQL-Queries: 1
+```
+
+---
+
+### Індекси БД (`indexes.sql`) та `EXPLAIN` до і після
+
+Команда виконання:
+```powershell
+$db = docker ps --filter "ancestor=mysql:8.0" --format "{{.Names}}" | Select-Object -First 1
+Get-Content -Raw ".\Computer Workshop 7\indexes.sql" | docker exec -i $db mysql -uroot -proot_password --table
+```
+
+`EXPLAIN` ДО створення індексів:
+```text
++----+-------------+------------+------------+-------+---------------+-------------+---------+----------------------------+------+----------+----------------------------------+
+| id | select_type | table      | partitions | type  | possible_keys | key         | key_len | ref                        | rows | filtered | Extra                            |
++----+-------------+------------+------------+-------+---------------+-------------+---------+----------------------------+------+----------+----------------------------------+
+|  1 | PRIMARY     | t          | NULL       | index | NULL          | PRIMARY     | 4       | NULL                       |  305 |    33.33 | Using where; Backward index scan |
+|  1 | PRIMARY     | <derived2> | NULL       | ref   | <auto_key0>   | <auto_key0> | 1       | php_workshop_db.t.priority |   10 |   100.00 | NULL                             |
+|  2 | DERIVED     | tickets    | NULL       | ALL   | NULL          | NULL        | NULL    | NULL                       |  305 |   100.00 | Using temporary                  |
++----+-------------+------------+------------+-------+---------------+-------------+---------+----------------------------+------+----------+----------------------------------+
++----+-------------+---------+------------+-------+---------------+---------+---------+------+------+----------+----------------------------------+
+| id | select_type | table   | partitions | type  | possible_keys | key     | key_len | ref  | rows | filtered | Extra                            |
++----+-------------+---------+------------+-------+---------------+---------+---------+------+------+----------+----------------------------------+
+|  1 | SIMPLE      | tickets | NULL       | index | NULL          | PRIMARY | 4       | NULL |  305 |    33.33 | Using where; Backward index scan |
++----+-------------+---------+------------+-------+---------------+---------+---------+------+------+----------+----------------------------------+
+```
+
+`EXPLAIN` ПІСЛЯ створення індексів (`idx_tickets_status_id` та `idx_tickets_priority`):
+```text
++----+-------------+------------+------------+-------+-----------------------+-----------------------+---------+----------------------------+------+----------+----------------------------------+
+| id | select_type | table      | partitions | type  | possible_keys         | key                   | key_len | ref                        | rows | filtered | Extra                            |
++----+-------------+------------+------------+-------+-----------------------+-----------------------+---------+----------------------------+------+----------+----------------------------------+
+|  1 | PRIMARY     | t          | NULL       | ref   | idx_tickets_status_id | idx_tickets_status_id | 1       | const                      |  105 |   100.00 | Using where; Backward index scan |
+|  1 | PRIMARY     | <derived2> | NULL       | ref   | <auto_key0>           | <auto_key0>           | 1       | php_workshop_db.t.priority |   10 |   100.00 | NULL                             |
+|  2 | DERIVED     | tickets    | NULL       | index | idx_tickets_priority  | idx_tickets_priority  | 1       | NULL                       |  305 |   100.00 | Using index                      |
++----+-------------+------------+------------+-------+-----------------------+-----------------------+---------+----------------------------+------+----------+----------------------------------+
++----+-------------+---------+------------+------+----------------------+----------------------+---------+-------+------+----------+----------------------------------+
+| id | select_type | table   | partitions | type | possible_keys        | key                  | key_len | ref   | rows | filtered | Extra                            |
++----+-------------+---------+------------+------+----------------------+----------------------+---------+-------+------+----------+----------------------------------+
+|  1 | SIMPLE      | tickets | NULL       | ref  | idx_tickets_priority | idx_tickets_priority | 1       | const |  100 |   100.00 | Using where; Backward index scan |
++----+-------------+---------+------------+------+----------------------+----------------------+---------+-------+------+----------+----------------------------------+
+```
+
+---
+
+- Час / RPS до (`Document Length: 34881 bytes`): **317.38 req/s**, **~63.015 ms**
+- Час / RPS після (`Document Length: 34881 bytes`): **893.40 req/s**, **~22.387 ms**
 
 ### Висновок: 
-Бачимо, що хоч ми і виконали оптимізацію за допомогою кешування, швидшим залишився минула версія коду `api.php`. Це пов'язано з тим, що файлове кешування на невеликих об'ємах даних і за високого рівня паралельності створює "пляшкове горлишко" через дискові блокування і затримки I/O в Docker, в той час як MySQL ефективно утримує дані в оперативній пам'яті. Як варіант, можна б було використовувати спеціальні БД по типу Redis які б робили кешування в опертивну пам'ять.
+Проведені заміри на однаковому наборі даних (105 відкритих тікетів, `Document Length: 34881 bytes`) підтвердили ефективність оптимізації: усунення проблеми N+1 через `LEFT JOIN` скоротило кількість SQL-запитів зі **106 до 1** (час вибірки знизився з 38.51 мс до 6.08 мс), додавання композитного індексу `idx_tickets_status_id` та покриваючого індексу `idx_tickets_priority` усунуло повне сканування (`ALL` + `Using temporary`) в `EXPLAIN`, а кешування виключно `HelpDesk::openTickets()` звело запити до БД при повторних зверненнях до **0** і збільшило пропускну здатність API під навантаженням у **2.8×** (з **317.38** до **893.40 req/s**).
