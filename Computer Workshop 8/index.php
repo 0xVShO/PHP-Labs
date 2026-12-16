@@ -3,6 +3,16 @@ session_start();
 if (empty($_SESSION['csrf_token'])) {
     $_SESSION['csrf_token'] = bin2hex(random_bytes(32));
 }
+if (empty($_SESSION['role'])) {
+    $_SESSION['role'] = 'support';
+}
+if (isset($_GET['set_role']) && is_string($_GET['set_role']) && in_array($_GET['set_role'], ['user', 'support'], true)) {
+    $_SESSION['role'] = $_GET['set_role'];
+    header('Location: index.php');
+    exit;
+}
+$currentRole = $_SESSION['role'];
+$canChangeStatus = in_array($currentRole, ['support', 'admin'], true);
 ?>
 <!DOCTYPE html>
 <html lang="uk">
@@ -10,12 +20,27 @@ if (empty($_SESSION['csrf_token'])) {
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <meta name="csrf-token" content="<?= htmlspecialchars($_SESSION['csrf_token'], ENT_QUOTES, 'UTF-8') ?>">
+    <meta name="user-role" content="<?= htmlspecialchars($currentRole, ENT_QUOTES, 'UTF-8') ?>">
     <title>Система тікетів Helpdesk</title>
     <link rel="stylesheet" href="style.css">
 </head>
 <body>
     <div class="container">
         <h1>Helpdesk: Тікети підтримки</h1>
+
+        <div class="stats-block" style="display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 10px;">
+            <div>
+                <strong>Поточна роль:</strong>
+                <span><?= $currentRole === 'support' ? 'Оператор підтримки (support)' : 'Користувач (user)' ?></span>
+                <?php if (!$canChangeStatus): ?>
+                    <span style="color: #e74c3c; font-size: 0.9em;">— зміна статусу заборонена (403)</span>
+                <?php endif; ?>
+            </div>
+            <div>
+                <a href="?set_role=support" style="margin-right: 10px;">Увійти як Support</a>
+                <a href="?set_role=user">Увійти як User</a>
+            </div>
+        </div>
 
         <div class="stats-block">
             <h3>Статистика системи:</h3>
@@ -38,14 +63,13 @@ if (empty($_SESSION['csrf_token'])) {
     
             <form id="addTicketForm">
                 <input type="hidden" name="ticket_id" id="ticket_id" value="">
-                <!-- CSRF Токен для форми -->
                 <input type="hidden" name="csrf_token" value="<?= htmlspecialchars($_SESSION['csrf_token'], ENT_QUOTES, 'UTF-8') ?>">
                 
                 <label for="subject">Тема тікета:</label>
-                <input type="text" id="subject" name="subject" required minlength="3" placeholder="Введіть тему тікету">
+                <input type="text" id="subject" name="subject" required minlength="3" maxlength="255" placeholder="Введіть тему тікету">
 
                 <label for="description">Опис проблеми:</label>
-                <textarea id="description" name="description" required minlength="15" placeholder="Детально опишіть суть проблеми (мінімум 15 символів)..."></textarea>
+                <textarea id="description" name="description" required minlength="15" maxlength="500" placeholder="Детально опишіть суть проблеми (мінімум 15 символів)..."></textarea>
 
                 <label for="priority">Пріоритет:</label>
                 <select id="priority" name="priority">

@@ -8,7 +8,6 @@ const successMsg = document.getElementById('success-msg');
 const errorMsg = document.getElementById('js-error-msg');
 const descInput = document.getElementById('description');
 
-// Отримуємо CSRF-токен зі сторінки
 const csrfToken = document.querySelector('meta[name="csrf-token"]')?.getAttribute('content') || '';
 
 if (showBtn && formContainer) {
@@ -85,7 +84,7 @@ function loadTickets(query = '') {
         })
         .then(data => {
             if (data.error) {
-                resultsContainer.innerHTML = `<p class="error-msg">${data.error}</p>`;
+                resultsContainer.innerHTML = `<p class="error-msg">${escapeHtml(data.error)}</p>`;
                 return;
             }
             
@@ -106,7 +105,7 @@ function loadTickets(query = '') {
                 let slaWarningHtml = ticket.is_overdue ? '<div class="sla-warning"><b>Увага:</b> SLA прострочено!</div>' : '';
                 let safeSubject = escapeHtml(ticket.subject);
                 let safeDescription = escapeHtml(ticket.description).replace(/\n/g, '<br>');
-                let slaText = ticket.sla_hours ? ` | SLA: ${ticket.sla_hours} год.` : '';
+                let slaText = ticket.sla_hours ? ` | SLA: ${escapeHtml(ticket.sla_hours)} год.` : '';
                 
                 html += `
                     <div class="ticket-card">
@@ -120,7 +119,7 @@ function loadTickets(query = '') {
                         <div class="ticket-info" style="margin-top: 15px; margin-bottom: 15px; line-height: 1.6;">
                             Тема: ${safeSubject}<br>
                             Опис: ${safeDescription}<br>
-                            Дата створення: ${ticket.created_at || 'Невідомо'}${slaText}
+                            Дата створення: ${escapeHtml(ticket.created_at || 'Невідомо')}${slaText}
                         </div>
                         
                         ${slaWarningHtml}
@@ -139,7 +138,7 @@ function loadTickets(query = '') {
             updateStats(open, inProgress, closed);
         })
         .catch(error => {
-            resultsContainer.innerHTML = `<p class="error-msg">Помилка завантаження: ${error.message}</p>`;
+            resultsContainer.innerHTML = `<p class="error-msg">Помилка завантаження: ${escapeHtml(error.message)}</p>`;
         });
 }
 
@@ -162,17 +161,18 @@ window.updateTicketStatus = function(ticketId, newStatus) {
     })
     .then(response => response.json())
     .then(data => {
-        if(data.success) {
+        if (data.success) {
             loadTickets(searchInput ? searchInput.value : '');
         } else {
             alert('Помилка оновлення статусу: ' + (data.error || ''));
+            loadTickets(searchInput ? searchInput.value : '');
         }
     })
     .catch(err => console.error(err));
 };
 
 window.deleteTicket = function(ticketId) {
-    if (!confirm('Видалити цей тікет? Всі дані буде втрачено назавжди.')) return; // Підтвердження дії
+    if (!confirm('Видалити цей тікет? Всі дані буде втрачено назавжди.')) return;
     
     const formData = new FormData();
     formData.append('ticket_id', ticketId);
@@ -185,7 +185,7 @@ window.deleteTicket = function(ticketId) {
     })
     .then(response => response.json())
     .then(data => {
-        if(data.success) {
+        if (data.success) {
             loadTickets(searchInput ? searchInput.value : '');
         } else {
             alert('Помилка видалення: ' + (data.error || ''));
@@ -265,12 +265,14 @@ if (ticketForm) {
                 loadTickets(searchInput ? searchInput.value : '');
             } else {
                 if (errorMsg) {
-                    errorMsg.innerHTML = data.errors ? data.errors.join('<br>') : (data.error || 'Помилка');
+                    errorMsg.innerHTML = data.errors
+                        ? data.errors.map(escapeHtml).join('<br>')
+                        : escapeHtml(data.error || 'Помилка');
                     errorMsg.style.display = 'block';
                 }
             }
         })
-        .catch(error => {
+        .catch(() => {
             if (errorMsg) {
                 errorMsg.textContent = 'Помилка з\'єднання з сервером';
                 errorMsg.style.display = 'block';
