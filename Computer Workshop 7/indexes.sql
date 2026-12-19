@@ -1,37 +1,43 @@
 USE php_workshop_db;
 
+-- 1. Існуючі індекси з tickets.sql (idx_status вже присутній)
+SHOW INDEX FROM tickets;
+
+-- 2. EXPLAIN ДО додавання нових індексів (відтворюється напряму на схемі з tickets.sql)
+-- Запит A: вибірка відкритих тікетів, відсортованих за датою створення (idx_status + Using filesort)
 EXPLAIN
-SELECT t.*, pc.priority_count
-FROM tickets t
-LEFT JOIN (
-    SELECT priority, COUNT(*) AS priority_count
-    FROM tickets
-    GROUP BY priority
-) pc ON t.priority = pc.priority
-WHERE t.status = 'open'
-ORDER BY t.id DESC;
+SELECT id, subject, description, priority, status, created_at, is_urgent, sla_hours
+FROM tickets
+WHERE status = 'open'
+ORDER BY created_at DESC, id DESC;
 
+-- Запит B: вибірка термінових тікетів за пріоритетом (повне сканування ALL + Using filesort)
 EXPLAIN
-SELECT * FROM tickets WHERE priority = 'high' ORDER BY id DESC;
+SELECT id, subject, description, priority, status, created_at, is_urgent, sla_hours
+FROM tickets
+WHERE priority = 'high'
+ORDER BY created_at DESC, id DESC;
 
--- Композитний індекс для фільтрації за статусом та сортування за id (усуває filesort)
-CREATE INDEX idx_tickets_status_id ON tickets (status, id);
+-- 3. Композитні індекси (idx_status з tickets.sql залишається недоторканим)
+-- Усуває Using filesort для фільтрації за статусом + сортування за (created_at, id)
+CREATE INDEX idx_tickets_status_created_at ON tickets (status, created_at, id);
 
--- Індекс для швидкої агрегації GROUP BY priority (covering index) та фільтрації за пріоритетом
-CREATE INDEX idx_tickets_priority ON tickets (priority);
+-- Усуває повне сканування (ALL) та Using filesort для фільтрації за пріоритетом + сортування за (created_at, id)
+CREATE INDEX idx_tickets_priority_created_at ON tickets (priority, created_at, id);
 
 ANALYZE TABLE tickets;
 
+-- 4. EXPLAIN ПІСЛЯ створення індексів
+-- Запит A: key = idx_tickets_status_created_at, Extra = Backward index scan (без Using filesort)
 EXPLAIN
-SELECT t.*, pc.priority_count
-FROM tickets t
-LEFT JOIN (
-    SELECT priority, COUNT(*) AS priority_count
-    FROM tickets
-    GROUP BY priority
-) pc ON t.priority = pc.priority
-WHERE t.status = 'open'
-ORDER BY t.id DESC;
+SELECT id, subject, description, priority, status, created_at, is_urgent, sla_hours
+FROM tickets
+WHERE status = 'open'
+ORDER BY created_at DESC, id DESC;
 
+-- Запит B: type = ref, key = idx_tickets_priority_created_at, Extra = Backward index scan (без ALL і Using filesort)
 EXPLAIN
-SELECT * FROM tickets WHERE priority = 'high' ORDER BY id DESC;
+SELECT id, subject, description, priority, status, created_at, is_urgent, sla_hours
+FROM tickets
+WHERE priority = 'high'
+ORDER BY created_at DESC, id DESC;

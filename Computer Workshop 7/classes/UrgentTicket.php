@@ -1,5 +1,5 @@
 <?php
-require_once 'Ticket.php';
+require_once __DIR__ . '/Ticket.php';
 
 class UrgentTicket extends Ticket {
     protected int $slaHours;
@@ -11,11 +11,10 @@ class UrgentTicket extends Ticket {
         string $description,
         int $slaHours,
         string $createdAt = 'now',
-        ?int $id = null,
-        ?int $priorityCount = null
+        ?int $id = null
     ) {
-        parent::__construct($subject, $priority, $status, $description, $createdAt, $id, $priorityCount);
-        $this->slaHours = $slaHours;
+        parent::__construct($subject,$priority, $status,$description, $createdAt,$id);
+        $this->slaHours = max(1,$slaHours);
     }
 
     public function getInfo(): string {

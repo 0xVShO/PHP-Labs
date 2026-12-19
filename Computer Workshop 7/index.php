@@ -18,25 +18,29 @@
         </div>
 
         <h2>Список тікетів:</h2>
-        
+
         <input type="text" id="status-search" placeholder="Пошук за статусом (наприклад: open, in_progress, closed)..." style="width: 100%; padding: 10px; margin-bottom: 20px; border: 1px solid #ccc; border-radius: 4px; box-sizing: border-box;">
 
         <div id="results" class="tickets-grid"></div>
-        
+        <div id="pagination-controls" style="text-align: center; margin: 20px 0; display: none;">
+            <p id="shown-counter"></p>
+            <button type="button" id="loadMoreBtn">Показати ще</button>
+        </div>
+
         <button id="showFormBtn">+</button>
-        
+
         <div class="ticket-form-container" style="display: none;">
             <p id="success-msg" class="success-msg" style="display: none;"></p>
             <p id="js-error-msg" class="error-msg js-error-msg"></p>
-    
+
             <form id="addTicketForm">
                 <input type="hidden" name="ticket_id" id="ticket_id" value="">
-                
+
                 <label for="subject">Тема тікета:</label>
-                <input type="text" id="subject" name="subject" required minlength="3" placeholder="Введіть тему тікету">
+                <input type="text" id="subject" name="subject" required minlength="3" maxlength="255" placeholder="Введіть тему тікету">
 
                 <label for="description">Опис проблеми:</label>
-                <textarea id="description" name="description" required minlength="15" placeholder="Детально опишіть суть проблеми (мінімум 15 символів)..."></textarea>
+                <textarea id="description" name="description" required minlength="15" maxlength="500" placeholder="Детально опишіть суть проблеми (від 15 до 500 символів)..."></textarea>
 
                 <label for="priority">Пріоритет:</label>
                 <select id="priority" name="priority">

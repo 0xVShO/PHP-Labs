@@ -1,6 +1,6 @@
 <?php
-require_once 'Ticket.php';
-require_once 'UrgentTicket.php';
+require_once __DIR__ . '/Ticket.php';
+require_once __DIR__ . '/UrgentTicket.php';
 
 class HelpDesk {
     private PDO $pdo;
@@ -9,20 +9,14 @@ class HelpDesk {
     private int $queryCount = 0;
     private string $lastSource = 'database';
 
-    private const BASE_SELECT_WITH_COUNT = "
-        SELECT t.*, pc.priority_count
-        FROM tickets t
-        LEFT JOIN (
-            SELECT priority, COUNT(*) AS priority_count
-            FROM tickets
-            GROUP BY priority
-        ) pc ON t.priority = pc.priority
-    ";
+    private const ALLOWED_STATUSES = ['open', 'in_progress', 'closed'];
+    private const TICKET_COLUMNS = 'id, subject, description, priority, status, created_at, is_urgent, sla_hours';
+    private const ORDER_BY_NEWEST = 'ORDER BY created_at DESC, id DESC';
 
-    public function __construct(PDO $pdo, ?string $cacheFile = null, int $cacheTtl = 60) {
-        $this->pdo = $pdo;
+    public function __construct(PDO $pdo, ?string $cacheFile = null, int$cacheTtl = 60) {
+        $this->pdo =$pdo;
         $this->cacheFile =$cacheFile ?? (sys_get_temp_dir() . '/cw7_open_tickets_cache.json');
-        $this->cacheTtl = $cacheTtl;
+        $this->cacheTtl = max(1,$cacheTtl);
     }
 
     public function getQueryCount(): int {
@@ -38,53 +32,40 @@ class HelpDesk {
     }
 
     public function invalidateOpenTicketsCache(): void {
+        clearstatcache(true, $this->cacheFile);
         if (is_file($this->cacheFile)) {
             @unlink($this->cacheFile);
         }
+        clearstatcache(true, $this->cacheFile);
     }
 
-    private function query(string $sql, array $params = []): PDOStatement {
-        $this->queryCount++;
-        $stmt = $this->pdo->prepare($sql);
+    private function query(string $sql, array$params = []): PDOStatement {
+        $this->queryCount++;$stmt = $this->pdo->prepare($sql);
         $stmt->execute($params);
         return $stmt;
     }
 
-    private function ticketExists(int $id): bool {
-        $stmt = $this->query("SELECT 1 FROM tickets WHERE id = :id", [':id' => $id]);
-        return (bool)$stmt->fetchColumn();
-    }
-
     private function hydrateTicket(array $row): Ticket {
-        $priorityCount = isset($row['priority_count']) ? (int)$row['priority_count'] : null;
-
-        if ((int)$row['is_urgent'] === 1) {
+        if ((int)$row['is_urgent'] === 1) {$slaHours = $row['sla_hours'] !== null ? (int)$row['sla_hours'] : 24;
             return new UrgentTicket(
-                $row['subject'],
-                $row['priority'],
-                $row['status'],
-                $row['description'],
-                (int)$row['sla_hours'],
-                $row['created_at'],
-                (int)$row['id'],
-                $priorityCount
+                $row['subject'],$row['priority'],
+                $row['status'],$row['description'],
+                $slaHours,$row['created_at'],
+                (int)$row['id']
             );
         }
 
         return new Ticket(
             $row['subject'],
-            $row['priority'],
-            $row['status'],
-            $row['description'],
-            $row['created_at'],
-            (int)$row['id'],
-            $priorityCount
+            $row['priority'],$row['status'],
+            $row['description'],$row['created_at'],
+            (int)$row['id']
         );
     }
 
-    public function addTicket(Ticket $ticket): void {
-        $isUrgent = $ticket instanceof UrgentTicket ? 1 : 0;
-        $sla = $ticket instanceof UrgentTicket ? $ticket->getSlaHours() : null;
+    public function addTicket(Ticket $ticket): int {
+        $isUrgent =$ticket instanceof UrgentTicket ? 1 : 0;
+        $sla =$ticket instanceof UrgentTicket ? $ticket->getSlaHours() : null;
 
         $this->query(
             "INSERT INTO tickets (description, subject, priority, status, created_at, is_urgent, sla_hours)
@@ -96,18 +77,22 @@ class HelpDesk {
                 ':stat' => $ticket->getStatus(),
                 ':created_at' => $ticket->getCreatedAt()->format('Y-m-d H:i:s'),
                 ':is_urg' => $isUrgent,
-                ':sla' => $sla
+                ':sla' => $sla,
             ]
         );
 
         $this->invalidateOpenTicketsCache();
+        return (int)$this->pdo->lastInsertId();
     }
 
     /**
      * Повертає відкриті тікети з файловим кешуванням (TTL = 60 сек).
      */
     public function openTickets(): array {
-        if (is_file($this->cacheFile) && (time() - filemtime($this->cacheFile)) < $this->cacheTtl) {
+        clearstatcache(true, $this->cacheFile);
+        $mtime = @filemtime($this->cacheFile);
+
+        if ($mtime !== false && (time() - $mtime) < $this->cacheTtl) {
             $raw = @file_get_contents($this->cacheFile);
             if ($raw !== false) {
                 $rows = json_decode($raw, true);
@@ -119,35 +104,22 @@ class HelpDesk {
         }
 
         $stmt = $this->query(
-            self::BASE_SELECT_WITH_COUNT . " WHERE t.status = :status ORDER BY t.id DESC",
+            'SELECT ' . self::TICKET_COLUMNS . ' FROM tickets WHERE status = :status ' . self::ORDER_BY_NEWEST,
             [':status' => 'open']
         );
         $rows = $stmt->fetchAll();
 
-        $tmpFile = $this->cacheFile . '.' . uniqid('', true) . '.tmp';
-        if (@file_put_contents($tmpFile, json_encode($rows, JSON_UNESCAPED_UNICODE), LOCK_EX) !== false) {
-            @rename($tmpFile, $this->cacheFile);
+        $encoded = json_encode($rows, JSON_UNESCAPED_UNICODE);
+        if ($encoded !== false) {
+            $tmpFile = $this->cacheFile . '.' . uniqid('', true) . '.tmp';
+            if (@file_put_contents($tmpFile, $encoded, LOCK_EX) !== false) {
+                if (!@rename($tmpFile, $this->cacheFile)) {
+                    @unlink($tmpFile);
+                } else {
+                    clearstatcache(true, $this->cacheFile);
+                }
+            }
         }
-
-        $this->lastSource = 'database';
-        return array_map([$this, 'hydrateTicket'], $rows);
-    }
-
-    /**
-     * Неоптимізована версія (N+1) виключно для замірів у benchmark.php.
-     */
-    public function openTicketsNaiveNPlus1(): array {
-        $stmt = $this->query("SELECT * FROM tickets WHERE status = :status ORDER BY id DESC", [':status' => 'open']);
-        $rows = $stmt->fetchAll();
-
-        foreach ($rows as &$row) {
-            $cntStmt = $this->query(
-                "SELECT COUNT(*) FROM tickets WHERE priority = :priority",
-                [':priority' => $row['priority']]
-            );
-            $row['priority_count'] = (int)$cntStmt->fetchColumn();
-        }
-        unset($row);
 
         $this->lastSource = 'database';
         return array_map([$this, 'hydrateTicket'], $rows);
@@ -155,7 +127,7 @@ class HelpDesk {
 
     public function closedTickets(): array {
         $stmt = $this->query(
-            self::BASE_SELECT_WITH_COUNT . " WHERE t.status = :status ORDER BY t.id DESC",
+            'SELECT ' . self::TICKET_COLUMNS . ' FROM tickets WHERE status = :status ' . self::ORDER_BY_NEWEST,
             [':status' => 'closed']
         );
         $this->lastSource = 'database';
@@ -164,7 +136,7 @@ class HelpDesk {
 
     public function inProgressTickets(): array {
         $stmt = $this->query(
-            self::BASE_SELECT_WITH_COUNT . " WHERE t.status = :status ORDER BY t.id DESC",
+            'SELECT ' . self::TICKET_COLUMNS . ' FROM tickets WHERE status = :status ' . self::ORDER_BY_NEWEST,
             [':status' => 'in_progress']
         );
         $this->lastSource = 'database';
@@ -172,14 +144,16 @@ class HelpDesk {
     }
 
     public function getAllTickets(): array {
-        $stmt = $this->query(self::BASE_SELECT_WITH_COUNT . " ORDER BY t.id DESC");
+        $stmt = $this->query(
+            'SELECT ' . self::TICKET_COLUMNS . ' FROM tickets ' . self::ORDER_BY_NEWEST
+        );
         $this->lastSource = 'database';
         return array_map([$this, 'hydrateTicket'], $stmt->fetchAll());
     }
 
     public function findByPriority(string $priority): array {
         $stmt = $this->query(
-            self::BASE_SELECT_WITH_COUNT . " WHERE t.priority = :priority ORDER BY t.id DESC",
+            'SELECT ' . self::TICKET_COLUMNS . ' FROM tickets WHERE priority = :priority ' . self::ORDER_BY_NEWEST,
             [':priority' => $priority]
         );
         $this->lastSource = 'database';
@@ -187,33 +161,62 @@ class HelpDesk {
     }
 
     public function searchByStatus(string $query): array {
-        $stmt = $this->query(
-            self::BASE_SELECT_WITH_COUNT . " WHERE t.status LIKE :query ORDER BY t.id DESC",
-            [':query' => $query . '%']
-        );
+        $normalized = strtolower(trim($query));
+        if ($normalized === '') {
+            return $this->getAllTickets();
+        }
+
+        $matched = array_values(array_filter(
+            self::ALLOWED_STATUSES,
+            static fn(string $status): bool => str_starts_with($status, $normalized)
+        ));
+
+        if ($matched === []) {
+            $this->lastSource = 'database';
+            return [];
+        }
+
+        if (count($matched) === 1) {
+            $stmt = $this->query(
+                'SELECT ' . self::TICKET_COLUMNS . ' FROM tickets WHERE status = :status ' . self::ORDER_BY_NEWEST,
+                [':status' => $matched[0]]
+            );
+        } else {
+            $placeholders = implode(', ', array_fill(0, count($matched), '?'));
+            $stmt = $this->query(
+                'SELECT ' . self::TICKET_COLUMNS . " FROM tickets WHERE status IN ({$placeholders}) " . self::ORDER_BY_NEWEST,
+                $matched
+            );
+        }
+
         $this->lastSource = 'database';
         return array_map([$this, 'hydrateTicket'], $stmt->fetchAll());
     }
 
     public function findById(int $id): ?Ticket {
-        $stmt = $this->query("SELECT * FROM tickets WHERE id = :id", [':id' => $id]);
-        $row = $stmt->fetch(PDO::FETCH_ASSOC);
+        $stmt = $this->query(
+            'SELECT ' . self::TICKET_COLUMNS . ' FROM tickets WHERE id = :id',
+            [':id' => $id]
+        );
+        $row = $stmt->fetch();
         $this->lastSource = 'database';
         return $row ? $this->hydrateTicket($row) : null;
     }
 
     public function updateStatus(int $id, string $status): bool {
-        if (!$this->ticketExists($id)) {
-            return false;
+        $stmt = $this->query(
+            'UPDATE tickets SET status = :status WHERE id = :id',
+            [':status' => $status, ':id' => $id]
+        );
+        $matched = $stmt->rowCount() > 0;
+        if ($matched) {
+            $this->invalidateOpenTicketsCache();
         }
-
-        $this->query("UPDATE tickets SET status = :status WHERE id = :id", [':status' => $status, ':id' => $id]);
-        $this->invalidateOpenTicketsCache();
-        return true;
+        return $matched;
     }
 
     public function deleteTicket(int $id): bool {
-        $stmt = $this->query("DELETE FROM tickets WHERE id = :id", [':id' => $id]);
+        $stmt = $this->query('DELETE FROM tickets WHERE id = :id', [':id' => $id]);
         $deleted = $stmt->rowCount() > 0;
         if ($deleted) {
             $this->invalidateOpenTicketsCache();
@@ -221,23 +224,30 @@ class HelpDesk {
         return $deleted;
     }
 
-    public function updateTicket(int $id, string $subject, string $description, string $priority, int $isUrgent, ?int $slaHours): bool {
-        if (!$this->ticketExists($id)) {
-            return false;
-        }
-
-        $this->query(
-            "UPDATE tickets SET subject = :sub, description = :desc, priority = :pri, is_urgent = :is_urg, sla_hours = :sla WHERE id = :id",
+    public function updateTicket(
+        int $id,
+        string $subject,
+        string $description,
+        string $priority,
+        int $isUrgent,
+        ?int $slaHours
+    ): bool {
+        $stmt =$this->query(
+            'UPDATE tickets
+             SET subject = :sub, description = :desc, priority = :pri, is_urgent = :is_urg, sla_hours = :sla
+             WHERE id = :id',
             [
                 ':sub' => $subject,
                 ':desc' => $description,
                 ':pri' => $priority,
                 ':is_urg' => $isUrgent,
                 ':sla' => $slaHours,
-                ':id' => $id
+                ':id' => $id,
             ]
         );
-        $this->invalidateOpenTicketsCache();
-        return true;
+        $matched =$stmt->rowCount() > 0;
+        if ($matched) {$this->invalidateOpenTicketsCache();
+        }
+        return $matched;
     }
 }

@@ -1,5 +1,25 @@
 # Порівняння роботи ДО і ПІСЛЯ оптимізації
 
+### Відтворюваний набір даних (`seed.php`)
+
+Для обох замірів (ДО і ПІСЛЯ) використовується чиста схема з `tickets.sql` (з базовим індексом `idx_status`) та один детермінований скрипт `seed.php` (`TRUNCATE TABLE tickets`, фіксований `seed=202607`, UTC):
+
+```powershell
+$db = docker ps --filter "ancestor=mysql:8.0" --format "{{.Names}}" | Select-Object -First 1
+docker exec -i $db mysql -uroot -proot_password php_workshop_db -e "DROP TABLE IF EXISTS tickets;"
+Get-Content -Raw "..\tickets.sql" | docker exec -i $db mysql -uroot -proot_password php_workshop_db
+docker exec -it phpprojects-php-server-1 php "/var/www/html/Computer Workshop 7/seed.php"
+```
+
+Результат генерації даних:
+```text
+Таблицю tickets очищено та заповнено детерміновано (seed=202607, всього=10000):
+  Статуси:    open=800, in_progress=1200, closed=8000
+  Пріоритети: high=1000, medium=3000, low=6000
+```
+
+---
+
 <details>
 <summary>Код початкової версії <code>api.php</code> :</summary>
 
@@ -257,17 +277,17 @@ if ($method === 'GET') {
 
 ---
 
-Команда для тестування (на однаковому наборі даних — 105 відкритих тікетів, `status=open`):
+Команда для тестування ДО оптимізації (набір даних із `seed.php`: 10 000 тікетів, 800 відкритих, `status=open`, схема `tickets.sql` з `idx_status`, без нових композитних індексів та без кешування):
 ```bash
-docker exec -it phpprojects-php-server-1 ab -n 200 -c 20 "http://localhost/Computer%20Workshop%207/api.php?resource=tickets&status=open"
+docker exec -it phpprojects-php-server-1 ab -n 200 -c 20 "http://localhost/Computer%20Workshop%207/api_before.php?resource=tickets&status=open"
 ```
 
-Результати виконання команди тестування для початкової версії `api.php` (ДО оптимізації):
+Результати виконання команди тестування ДО оптимізації:
 
 ```bash
 This is ApacheBench, Version 2.3 <$Revision: 1934973 $>
-Copyright 1996 Adam Twiss, Zeus Technology Ltd, http://www.zeustech.net/
-Licensed to The Apache Software Foundation, http://www.apache.org/
+Copyright 1996 Adam Twiss, Zeus Technology Ltd, [http://www.zeustech.net/](http://www.zeustech.net/)
+Licensed to The Apache Software Foundation, [http://www.apache.org/](http://www.apache.org/)
 
 Benchmarking localhost (be patient)
 Completed 100 requests
@@ -279,37 +299,37 @@ Server Software:        Apache/2.4.68
 Server Hostname:        localhost
 Server Port:            80
 
-Document Path:          /Computer%20Workshop%207/api.php?resource=tickets&status=open
-Document Length:        34881 bytes
+Document Path:          /Computer%20Workshop%207/api_before.php?resource=tickets&status=open
+Document Length:        279125 bytes
 
 Concurrency Level:      20
-Time taken for tests:   0.630 seconds
+Time taken for tests:   0.519 seconds
 Complete requests:      200
 Failed requests:        0
-Total transferred:      7030780 bytes
-HTML transferred:       6976200 bytes
-Requests per second:    317.38 [#/sec] (mean)
-Time per request:       63.015 [ms] (mean)
-Time per request:       3.151 [ms] (mean, across all concurrent requests)
-Transfer rate:          10895.81 [Kbytes/sec] received
+Total transferred:      55881211 bytes
+HTML transferred:       55825000 bytes
+Requests per second:    385.57 [#/sec] (mean)
+Time per request:       51.871 [ms] (mean)
+Time per request:       2.594 [ms] (mean, across all concurrent requests)
+Transfer rate:          105206.78 [Kbytes/sec] received
 
 Connection Times (ms)
               min  mean[+/-sd] median   max
-Connect:        0    0   0.4      0       2
-Processing:    29   46  15.1     41     155
-Waiting:       29   46  15.0     41     151
-Total:         29   47  15.3     42     155
+Connect:        0    0   0.1      0       1
+Processing:    32   47  13.0     41     102
+Waiting:       31   46  13.0     41     101
+Total:         32   47  13.1     42     102
 
 Percentage of the requests served within a certain time (ms)
   50%     42
-  66%     50
-  75%     53
-  80%     55
-  90%     59
-  95%     79
-  98%     97
-  99%     98
- 100%    155 (longest request)
+  66%     46
+  75%     49
+  80%     53
+  90%     65
+  95%     77
+  98%     93
+  99%    101
+ 100%    102 (longest request)
 ```
 
 ---
@@ -323,28 +343,92 @@ ini_set('display_errors', '0');
 header('Content-Type: application/json; charset=utf-8');
 
 $startTime = microtime(true);
-$startMemory = memory_get_peak_usage(true);
+$startMemory = memory_get_usage(false);
 
-require_once './db.php';
-require_once './lib/functions.php';
-require_once './classes/Ticket.php';
-require_once './classes/UrgentTicket.php';
-require_once './classes/HelpDesk.php';
+require_once __DIR__ . '/db.php';
+require_once __DIR__ . '/classes/Ticket.php';
+require_once __DIR__ . '/classes/UrgentTicket.php';
+require_once __DIR__ . '/classes/HelpDesk.php';
+require_once __DIR__ . '/lib/functions.php';
 
 function sendDebugHeaders(string $source, int $sqlQueryCount): void {
     global $startTime, $startMemory;
     $timeMs = round((microtime(true) - $startTime) * 1000, 2);
-    $memKb = round((memory_get_peak_usage(true) - $startMemory) / 1024, 2);
-    header("X-Debug-Source: $source");
-    header("X-Debug-Time-ms: $timeMs");
-    header("X-Debug-Memory-kb: $memKb");
-    header("X-Debug-SQL-Queries: $sqlQueryCount");
+    $peakDelta = max(0, memory_get_peak_usage(false) - $startMemory);
+    $memKb = round($peakDelta / 1024, 2);
+
+    header("X-Debug-Source: {$source}");
+    header("X-Debug-Time-ms: {$timeMs}");
+    header("X-Debug-Memory-kb: {$memKb}");
+    header("X-Debug-SQL-Queries: {$sqlQueryCount}");
 }
 
-$method = $_SERVER['REQUEST_METHOD'];
-$resource = $_GET['resource'] ?? null;
-$id = $_GET['id'] ?? $_POST['ticket_id'] ?? null;
-$action = $_GET['action'] ?? $_POST['action'] ?? null;
+function parsePositiveInt(mixed $value): int {
+    if (!is_scalar($value)) {
+        return 0;
+    }
+    $filtered = filter_var($value, FILTER_VALIDATE_INT, ['options' => ['min_range' => 1]]);
+    return $filtered === false ? 0 : (int)$filtered;
+}
+
+function validateTicketInput(array $post): array {
+    $subjectRaw = $post['subject'] ?? '';
+    $descriptionRaw = $post['description'] ?? '';
+    $priorityRaw = $post['priority'] ?? '';
+    $slaRaw = $post['sla_hours'] ?? null;
+
+    if (!is_string($subjectRaw) || !is_string($descriptionRaw) || !is_string($priorityRaw)) {
+        return ['errors' => ['Некоректний формат даних.']];
+    }
+
+    $subject = trim($subjectRaw);
+    $description = trim($descriptionRaw);
+    $priority = $priorityRaw;
+
+    $errors = [];
+    if (mb_strlen($subject) < 3 || mb_strlen($subject) > 255) {
+        $errors[] = 'Назва має бути від 3 до 255 символів.';
+    }
+    if (mb_strlen($description) < 15 || mb_strlen($description) > 500) {
+        $errors[] = 'Опис має бути від 15 до 500 символів.';
+    }
+    if (!in_array($priority, ['high', 'medium', 'low'], true)) {
+        $errors[] = 'Недопустимий рівень пріоритету.';
+    }
+
+    $slaHours = null;
+    if ($priority === 'high') {
+        if ($slaRaw === null || $slaRaw === '') {
+            $slaHours = 24;
+        } elseif (!is_scalar($slaRaw)) {
+            $errors[] = 'SLA має бути цілим числом від 1 до 72 годин.';
+        } else {
+            $parsedSla = filter_var($slaRaw, FILTER_VALIDATE_INT, [
+                'options' => ['min_range' => 1, 'max_range' => 72],
+            ]);
+            if ($parsedSla === false) {
+                $errors[] = 'SLA має бути в межах від 1 до 72 годин.';
+            } else {
+                $slaHours = (int)$parsedSla;
+            }
+        }
+    }
+
+    return [
+        'errors' => $errors,
+        'subject' => $subject,
+        'description' => $description,
+        'priority' => $priority,
+        'sla_hours' => $slaHours,
+        'is_urgent' => $priority === 'high' ? 1 : 0,
+    ];
+}
+
+$method = $_SERVER['REQUEST_METHOD'] ?? 'GET';
+$resource = isset($_GET['resource']) && is_string($_GET['resource']) ? $_GET['resource'] : null;
+$rawId = $_POST['ticket_id'] ?? $_POST['id'] ?? $_GET['id'] ?? null;
+$rawAction = $_POST['action'] ?? $_GET['action'] ?? null;
+$action = is_string($rawAction) ? $rawAction : null;
 
 if ($resource !== 'tickets') {
     http_response_code(404);
@@ -352,7 +436,8 @@ if ($resource !== 'tickets') {
     exit;
 }
 
-$formatTicket = function (Ticket $t): array {
+$nowTs = time();
+$formatTicket = static function (Ticket $t) use ($nowTs): array {
     return [
         'id' => $t->getId(),
         'subject' => $t->getSubject(),
@@ -362,8 +447,7 @@ $formatTicket = function (Ticket $t): array {
         'is_urgent' => $t instanceof UrgentTicket,
         'sla_hours' => $t instanceof UrgentTicket ? $t->getSlaHours() : null,
         'created_at' => $t->getCreatedAt()->format('Y-m-d H:i:s'),
-        'is_overdue' => function_exists('isOverdue') ? isOverdue($t) : false,
-        'priority_count' => $t->getPriorityCount(),
+        'is_overdue' => isOverdue($t, $nowTs),
     ];
 };
 
@@ -371,8 +455,8 @@ try {
     $manager = new HelpDesk($pdo);
 
     if ($method === 'GET') {
-        if (isset($_GET['id'])) {
-            $ticketId = (int)$_GET['id'];
+        if (array_key_exists('id', $_GET)) {
+            $ticketId = parsePositiveInt($_GET['id']);
             if ($ticketId <= 0) {
                 http_response_code(400);
                 echo json_encode(['success' => false, 'error' => 'Некоректний ID.'], JSON_UNESCAPED_UNICODE);
@@ -389,31 +473,46 @@ try {
                 http_response_code(404);
                 echo json_encode(['success' => false, 'error' => 'Тікет не знайдено.'], JSON_UNESCAPED_UNICODE);
             }
-        } else {
-            $statusFilter = $_GET['status'] ?? '';
-
-            if ($statusFilter === 'open') {
-                // Кешується виключно openTickets()
-                $tickets = $manager->openTickets();
-            } elseif ($statusFilter === 'closed') {
-                $tickets = $manager->closedTickets();
-            } elseif ($statusFilter === 'in_progress') {
-                $tickets = $manager->inProgressTickets();
-            } elseif (is_string($statusFilter) && $statusFilter !== '') {
-                $tickets = $manager->searchByStatus($statusFilter);
-            } else {
-                $tickets = $manager->getAllTickets();
-            }
-
-            $response = array_map($formatTicket, $tickets);
-
-            sendDebugHeaders($manager->getLastSource(), $manager->getQueryCount());
-            http_response_code(200);
-            echo json_encode($response, JSON_UNESCAPED_UNICODE);
+            exit;
         }
+
+        $statusFilter = isset($_GET['status']) && is_string($_GET['status']) ? trim($_GET['status']) : '';
+        $priorityFilter = isset($_GET['priority']) && is_string($_GET['priority']) ? trim($_GET['priority']) : '';
+
+        if ($statusFilter === 'open') {
+            // Кешується виключно openTickets()
+            $tickets = $manager->openTickets();
+        } elseif ($statusFilter === 'closed') {
+            $tickets = $manager->closedTickets();
+        } elseif ($statusFilter === 'in_progress') {
+            $tickets = $manager->inProgressTickets();
+        } elseif ($statusFilter !== '') {
+            $tickets = $manager->searchByStatus($statusFilter);
+        } elseif ($priorityFilter !== '') {
+            if (!in_array($priorityFilter, ['high', 'medium', 'low'], true)) {
+                http_response_code(400);
+                echo json_encode(['success' => false, 'error' => 'Недопустимий рівень пріоритету.'], JSON_UNESCAPED_UNICODE);
+                exit;
+            }
+            $tickets = $manager->findByPriority($priorityFilter);
+        } else {
+            $tickets = $manager->getAllTickets();
+        }
+
+        $response = array_map($formatTicket, $tickets);
+
+        sendDebugHeaders($manager->getLastSource(), $manager->getQueryCount());
+        http_response_code(200);
+        echo json_encode($response, JSON_UNESCAPED_UNICODE);
     } elseif ($method === 'POST') {
+        if ($rawAction !== null && !is_string($rawAction)) {
+            http_response_code(400);
+            echo json_encode(['success' => false, 'error' => 'Некоректний формат параметра action.'], JSON_UNESCAPED_UNICODE);
+            exit;
+        }
+
         if ($action === 'close') {
-            $ticketId = (int)$id;
+            $ticketId = parsePositiveInt($rawId);
             if ($ticketId <= 0) {
                 http_response_code(400);
                 echo json_encode(['success' => false, 'error' => 'Некоректний ID.'], JSON_UNESCAPED_UNICODE);
@@ -429,7 +528,7 @@ try {
             http_response_code(200);
             echo json_encode(['success' => true], JSON_UNESCAPED_UNICODE);
         } elseif ($action === 'update_status') {
-            $ticketId = (int)$id;
+            $ticketId = parsePositiveInt($rawId);
             $newStatus = $_POST['status'] ?? '';
 
             if ($ticketId <= 0 || !is_string($newStatus) || !in_array($newStatus, ['open', 'in_progress', 'closed'], true)) {
@@ -447,30 +546,13 @@ try {
             http_response_code(200);
             echo json_encode(['success' => true], JSON_UNESCAPED_UNICODE);
         } elseif ($action === 'update') {
-            $ticketId = (int)$id;
-            $subjectRaw = $_POST['subject'] ?? '';
-            $descriptionRaw = $_POST['description'] ?? '';
-            $priorityRaw = $_POST['priority'] ?? '';
+            $ticketId = parsePositiveInt($rawId);
+            $validated = validateTicketInput($_POST);
+            $errors = $validated['errors'];
 
-            if (!is_string($subjectRaw) || !is_string($descriptionRaw) || !is_string($priorityRaw)) {
-                http_response_code(400);
-                echo json_encode(['success' => false, 'errors' => ['Некоректний формат даних.']], JSON_UNESCAPED_UNICODE);
-                exit;
+            if ($ticketId <= 0) {
+                array_unshift($errors, 'Помилка ідентифікації тікета.');
             }
-
-            $subject = trim($subjectRaw);
-            $description = trim($descriptionRaw);
-            $priority = $priorityRaw;
-            $slaHours = isset($_POST['sla_hours']) ? (int)$_POST['sla_hours'] : 24;
-            $isUrgent = ($priority === 'high') ? 1 : 0;
-            $sla = ($priority === 'high') ? $slaHours : null;
-
-            $errors = [];
-            if ($ticketId <= 0) $errors[] = "Помилка ідентифікації тікета.";
-            if (mb_strlen($subject) < 3 || mb_strlen($subject) > 255) $errors[] = "Назва має бути від 3 до 255 символів.";
-            if (mb_strlen($description) < 15 || mb_strlen($description) > 500) $errors[] = "Опис має бути від 15 до 500 символів.";
-            if (!in_array($priority, ['high', 'medium', 'low'], true)) $errors[] = "Недопустимий рівень пріоритету.";
-            if ($priority === 'high' && ($slaHours < 1 || $slaHours > 72)) $errors[] = "SLA має бути в межах від 1 до 72 годин.";
 
             if (!empty($errors)) {
                 http_response_code(400);
@@ -478,7 +560,14 @@ try {
                 exit;
             }
 
-            if (!$manager->updateTicket($ticketId, $subject, $description, $priority, $isUrgent, $sla)) {
+            if (!$manager->updateTicket(
+                $ticketId,
+                $validated['subject'],
+                $validated['description'],
+                $validated['priority'],
+                $validated['is_urgent'],
+                $validated['sla_hours']
+            )) {
                 http_response_code(404);
                 echo json_encode(['success' => false, 'error' => 'Тікет не знайдено.'], JSON_UNESCAPED_UNICODE);
                 exit;
@@ -487,7 +576,7 @@ try {
             http_response_code(200);
             echo json_encode(['success' => true], JSON_UNESCAPED_UNICODE);
         } elseif ($action === 'delete') {
-            $ticketId = (int)$id;
+            $ticketId = parsePositiveInt($rawId);
             if ($ticketId <= 0) {
                 http_response_code(400);
                 echo json_encode(['success' => false, 'error' => 'Некоректний ID тікета.'], JSON_UNESCAPED_UNICODE);
@@ -503,43 +592,39 @@ try {
             http_response_code(200);
             echo json_encode(['success' => true], JSON_UNESCAPED_UNICODE);
         } elseif ($action === null || $action === '') {
-            $subjectRaw = $_POST['subject'] ?? '';
-            $descriptionRaw = $_POST['description'] ?? '';
-            $priorityRaw = $_POST['priority'] ?? '';
-
-            if (!is_string($subjectRaw) || !is_string($descriptionRaw) || !is_string($priorityRaw)) {
+            $validated = validateTicketInput($_POST);
+            if (!empty($validated['errors'])) {
                 http_response_code(400);
-                echo json_encode(['success' => false, 'errors' => ['Некоректний формат даних.']], JSON_UNESCAPED_UNICODE);
+                echo json_encode(['success' => false, 'errors' => $validated['errors']], JSON_UNESCAPED_UNICODE);
                 exit;
             }
 
-            $subject = trim($subjectRaw);
-            $description = trim($descriptionRaw);
-            $priority = $priorityRaw;
-            $slaHours = isset($_POST['sla_hours']) ? (int)$_POST['sla_hours'] : 24;
-
-            $errors = [];
-            if (mb_strlen($subject) < 3 || mb_strlen($subject) > 255) $errors[] = "Назва має бути від 3 до 255 символів.";
-            if (mb_strlen($description) < 15 || mb_strlen($description) > 500) $errors[] = "Опис має бути від 15 до 500 символів.";
-            if (!in_array($priority, ['high', 'medium', 'low'], true)) $errors[] = "Недопустимий рівень пріоритету.";
-            if ($priority === 'high' && ($slaHours < 1 || $slaHours > 72)) $errors[] = "SLA має бути в межах від 1 до 72 годин.";
-
-            if (!empty($errors)) {
-                http_response_code(400);
-                echo json_encode(['success' => false, 'errors' => $errors], JSON_UNESCAPED_UNICODE);
-                exit;
-            }
-
-            if ($priority === 'high') {
-                $ticket = new UrgentTicket($subject, $priority, 'open', $description, $slaHours, 'now');
+            if ($validated['priority'] === 'high') {
+                $ticket = new UrgentTicket(
+                    $validated['subject'],
+                    $validated['priority'],
+                    'open',
+                    $validated['description'],
+                    $validated['sla_hours'],
+                    'now'
+                );
             } else {
-                $ticket = new Ticket($subject, $priority, 'open', $description, 'now');
+                $ticket = new Ticket(
+                    $validated['subject'],
+                    $validated['priority'],
+                    'open',
+                    $validated['description'],
+                    'now'
+                );
             }
 
-            $manager->addTicket($ticket);
+            $createdId = $manager->addTicket($ticket);
 
             http_response_code(201);
-            echo json_encode(['success' => true, 'message' => 'Тікет успішно створено!'], JSON_UNESCAPED_UNICODE);
+            echo json_encode(
+                ['success' => true, 'id' => $createdId, 'message' => 'Тікет успішно створено!'],
+                JSON_UNESCAPED_UNICODE
+            );
         } else {
             http_response_code(400);
             echo json_encode(['success' => false, 'error' => 'Невідома дія.'], JSON_UNESCAPED_UNICODE);
@@ -549,7 +634,7 @@ try {
         echo json_encode(['success' => false, 'error' => 'Метод не дозволено.'], JSON_UNESCAPED_UNICODE);
     }
 } catch (Throwable $e) {
-    error_log("API Error: " . $e->getMessage());
+    error_log('API Error: ' . $e->getMessage());
     http_response_code(500);
     echo json_encode(['success' => false, 'error' => 'Внутрішня помилка сервера. Спробуйте пізніше.'], JSON_UNESCAPED_UNICODE);
 }
@@ -558,11 +643,16 @@ try {
 
 ---
 
-Результати виконання команди тестування для нової версії `api.php` (ПІСЛЯ оптимізації, той самий набір із 105 відкритих тікетів):
+Команда для тестування ПІСЛЯ оптимізації (той самий набір із 10 000 тікетів / 800 відкритих, після застосування `indexes.sql` і з файловим кешуванням `HelpDesk::openTickets()`):
+```bash
+docker exec -it phpprojects-php-server-1 ab -n 200 -c 20 "http://localhost/Computer%20Workshop%207/api.php?resource=tickets&status=open"
+```
+
+Результати виконання команди тестування для нової версії `api.php` (ПІСЛЯ оптимізації):
 ```bash
 This is ApacheBench, Version 2.3 <$Revision: 1934973 $>
-Copyright 1996 Adam Twiss, Zeus Technology Ltd, http://www.zeustech.net/
-Licensed to The Apache Software Foundation, http://www.apache.org/
+Copyright 1996 Adam Twiss, Zeus Technology Ltd, [http://www.zeustech.net/](http://www.zeustech.net/)
+Licensed to The Apache Software Foundation, [http://www.apache.org/](http://www.apache.org/)
 
 Benchmarking localhost (be patient)
 Completed 100 requests
@@ -575,73 +665,81 @@ Server Hostname:        localhost
 Server Port:            80
 
 Document Path:          /Computer%20Workshop%207/api.php?resource=tickets&status=open
-Document Length:        34881 bytes
+Document Length:        279125 bytes
 
 Concurrency Level:      20
-Time taken for tests:   0.224 seconds
+Time taken for tests:   0.390 seconds
 Complete requests:      200
 Failed requests:        0
-Total transferred:      7030581 bytes
-HTML transferred:       6976200 bytes
-Requests per second:    893.40 [#/sec] (mean)
-Time per request:       22.387 [ms] (mean)
-Time per request:       1.119 [ms] (mean, across all concurrent requests)
-Transfer rate:          30669.38 [Kbytes/sec] received
+Total transferred:      55880585 bytes
+HTML transferred:       55825000 bytes
+Requests per second:    512.33 [#/sec] (mean)
+Time per request:       39.037 [ms] (mean)
+Time per request:       1.952 [ms] (mean, across all concurrent requests)
+Transfer rate:          139792.72 [Kbytes/sec] received
 
 Connection Times (ms)
               min  mean[+/-sd] median   max
-Connect:        0    0   0.3      0       1
-Processing:     9   16   4.6     15      61
-Waiting:        7   15   4.6     15      59
-Total:         10   16   4.6     15      61
+Connect:        0    0   0.2      0       1
+Processing:    13   35   5.0     36      48
+Waiting:       12   35   5.1     35      47
+Total:         14   35   4.9     36      48
 
 Percentage of the requests served within a certain time (ms)
-  50%     15
-  66%     16
-  75%     18
-  80%     19
-  90%     20
-  95%     22
-  98%     24
-  99%     32
- 100%     61 (longest request)
+  50%     36
+  66%     37
+  75%     38
+  80%     39
+  90%     41
+  95%     42
+  98%     44
+  99%     46
+ 100%     48 (longest request)
 ```
 
 ---
 
-### Підтвердження усунення N+1 (лічильник SQL-запитів на однакових даних)
+### Аудит SQL-запитів та кешування (`benchmark.php`)
+
+У початковому `api.php` класичної проблеми N+1 не було (робота ведеться з однією таблицею `tickets` без підзапитів у циклі), проте були надлишкові звернення до БД:
+- при запиті всіх тікетів (`GET api.php?resource=tickets`) виконувались **3 окремі запити** (`findByPriority('high'|'medium'|'low')`) замість **1** (`getAllTickets()`);
+- при запиті `status=open` кожне звернення виконувало SQL-запит до БД (після кешування `HelpDesk::openTickets()` повторні звернення виконують **0** SQL-запитів).
 
 Команда для тестування (`benchmark.php`):
 ```bash
-docker exec -it phpprojects-php-server-1 php "/var/www/html/Computer Workshop 7/benchmark.php" --seed=300
+docker exec -it phpprojects-php-server-1 php "/var/www/html/Computer Workshop 7/benchmark.php"
 ```
 
 Результати заміру кількості SQL-запитів та часу виконання:
 
-| Варіант | Кількість тікетів | SQL-запитів | Джерело | Час (мс) |
+| Сценарій | Кількість тікетів | SQL-запитів | Джерело | Час (мс) |
 |---|---:|---:|---|---:|
-| ДО (N+1) | 105 | 106 | database | 38.51 |
-| ПІСЛЯ (JOIN + індекси, холодний кеш) | 105 | 1 | database | 6.08 |
-| ПІСЛЯ (`openTickets()` з кешу) | 105 | 0 | cache | 0.32 |
+| Усі тікети ДО (`findByPriority` × 3) | 10000 | 3 | database | 57.67 |
+| Усі тікети ПІСЛЯ (`getAllTickets()`) | 10000 | 1 | database | 65.07 |
+| `openTickets()` (холодний кеш + індекс) | 800 | 1 | database | 15.83 |
+| `openTickets()` (теплий кеш) | 800 | 0 | cache | 4.61 |
+| `findByPriority('high')` (без кешу + індекс) | 1000 | 1 | database | 11.34 |
 
-Перевірка HTTP-заголовків (`X-Debug-SQL-Queries` та `X-Debug-Source`):
+*Примітка: `getAllTickets()` скорочує кількість SQL-запитів із 3 до 1, але на 10 000 рядках виконує `Using filesort` (65.07 мс проти 57.67 мс у `findByPriority` × 3, що вже читає впорядкований індекс `idx_tickets_priority_created_at`). Для цільового кешованого методу `openTickets()` (800 тікетів) кеш зменшив кількість SQL-запитів із 1 до 0, а час виконання — у **3.43×** (з 15.83 мс до 4.61 мс).*
+
+Перевірка HTTP-заголовків (`X-Debug-*`):
 ```bash
 # 1. GET api.php?resource=tickets&status=open (холодний кеш)
 X-Debug-Source: database
-X-Debug-Time-ms: 22.07
-X-Debug-Memory-kb: 0
+X-Debug-Time-ms: 24.4
+X-Debug-Memory-kb: 1528.89
 X-Debug-SQL-Queries: 1
 
 # 2. GET api.php?resource=tickets&status=open (теплий кеш)
 X-Debug-Source: cache
-X-Debug-Time-ms: 2.08
-X-Debug-Memory-kb: 0
+X-Debug-Time-ms: 6.43
+X-Debug-Memory-kb: 1528.96
 X-Debug-SQL-Queries: 0
 
-# 3. GET api.php?resource=tickets&status=closed (без кешування)
+# 3. GET api.php?resource=tickets&status=closed (без кешування, 8000 записів)
 X-Debug-Source: database
-X-Debug-Time-ms: 25.42
-X-Debug-Memory-kb: 0
+X-Debug-Time-ms: 70.72
+X-Debug-Memory-kb: 14233.85
 X-Debug-SQL-Queries: 1
 ```
 
@@ -652,45 +750,51 @@ X-Debug-SQL-Queries: 1
 Команда виконання:
 ```powershell
 $db = docker ps --filter "ancestor=mysql:8.0" --format "{{.Names}}" | Select-Object -First 1
-Get-Content -Raw ".\Computer Workshop 7\indexes.sql" | docker exec -i $db mysql -uroot -proot_password --table
+Get-Content -Raw ".\indexes.sql" | docker exec -i $db mysql -uroot -proot_password --table
 ```
 
-`EXPLAIN` ДО створення індексів:
+Індекси таблиці `tickets` ДО виконання `indexes.sql` (базова схема з `tickets.sql`, індекс `idx_status` вже існує):
 ```text
-+----+-------------+------------+------------+-------+---------------+-------------+---------+----------------------------+------+----------+----------------------------------+
-| id | select_type | table      | partitions | type  | possible_keys | key         | key_len | ref                        | rows | filtered | Extra                            |
-+----+-------------+------------+------------+-------+---------------+-------------+---------+----------------------------+------+----------+----------------------------------+
-|  1 | PRIMARY     | t          | NULL       | index | NULL          | PRIMARY     | 4       | NULL                       |  305 |    33.33 | Using where; Backward index scan |
-|  1 | PRIMARY     | <derived2> | NULL       | ref   | <auto_key0>   | <auto_key0> | 1       | php_workshop_db.t.priority |   10 |   100.00 | NULL                             |
-|  2 | DERIVED     | tickets    | NULL       | ALL   | NULL          | NULL        | NULL    | NULL                       |  305 |   100.00 | Using temporary                  |
-+----+-------------+------------+------------+-------+---------------+-------------+---------+----------------------------+------+----------+----------------------------------+
-+----+-------------+---------+------------+-------+---------------+---------+---------+------+------+----------+----------------------------------+
-| id | select_type | table   | partitions | type  | possible_keys | key     | key_len | ref  | rows | filtered | Extra                            |
-+----+-------------+---------+------------+-------+---------------+---------+---------+------+------+----------+----------------------------------+
-|  1 | SIMPLE      | tickets | NULL       | index | NULL          | PRIMARY | 4       | NULL |  305 |    33.33 | Using where; Backward index scan |
-+----+-------------+---------+------------+-------+---------------+---------+---------+------+------+----------+----------------------------------+
++---------+------------+------------+--------------+-------------+-----------+-------------+----------+--------+------+------------+---------+---------------+---------+------------+
+| Table   | Non_unique | Key_name   | Seq_in_index | Column_name | Collation | Cardinality | Sub_part | Packed | Null | Index_type | Comment | Index_comment | Visible | Expression |
++---------+------------+------------+--------------+-------------+-----------+-------------+----------+--------+------+------------+---------+---------------+---------+------------+
+| tickets |          0 | PRIMARY    |            1 | id          | A         |        9942 |     NULL |   NULL |      | BTREE      |         |               | YES     | NULL       |
+| tickets |          1 | idx_status |            1 | status      | A         |           3 |     NULL |   NULL |      | BTREE      |         |               | YES     | NULL       |
++---------+------------+------------+--------------+-------------+-----------+-------------+----------+--------+------+------------+---------+---------------+---------+------------+
 ```
 
-`EXPLAIN` ПІСЛЯ створення індексів (`idx_tickets_status_id` та `idx_tickets_priority`):
+`EXPLAIN` ДО створення нових індексів (для `status = 'open'` використовується `idx_status` із `Using filesort`; для `priority = 'high'` — повне сканування `ALL` на 9 942 рядках із `Using filesort`):
 ```text
-+----+-------------+------------+------------+-------+-----------------------+-----------------------+---------+----------------------------+------+----------+----------------------------------+
-| id | select_type | table      | partitions | type  | possible_keys         | key                   | key_len | ref                        | rows | filtered | Extra                            |
-+----+-------------+------------+------------+-------+-----------------------+-----------------------+---------+----------------------------+------+----------+----------------------------------+
-|  1 | PRIMARY     | t          | NULL       | ref   | idx_tickets_status_id | idx_tickets_status_id | 1       | const                      |  105 |   100.00 | Using where; Backward index scan |
-|  1 | PRIMARY     | <derived2> | NULL       | ref   | <auto_key0>           | <auto_key0>           | 1       | php_workshop_db.t.priority |   10 |   100.00 | NULL                             |
-|  2 | DERIVED     | tickets    | NULL       | index | idx_tickets_priority  | idx_tickets_priority  | 1       | NULL                       |  305 |   100.00 | Using index                      |
-+----+-------------+------------+------------+-------+-----------------------+-----------------------+---------+----------------------------+------+----------+----------------------------------+
-+----+-------------+---------+------------+------+----------------------+----------------------+---------+-------+------+----------+----------------------------------+
-| id | select_type | table   | partitions | type | possible_keys        | key                  | key_len | ref   | rows | filtered | Extra                            |
-+----+-------------+---------+------------+------+----------------------+----------------------+---------+-------+------+----------+----------------------------------+
-|  1 | SIMPLE      | tickets | NULL       | ref  | idx_tickets_priority | idx_tickets_priority | 1       | const |  100 |   100.00 | Using where; Backward index scan |
-+----+-------------+---------+------------+------+----------------------+----------------------+---------+-------+------+----------+----------------------------------+
++----+-------------+---------+------------+------+---------------+------------+---------+-------+------+----------+---------------------------------------+
+| id | select_type | table   | partitions | type | possible_keys | key        | key_len | ref   | rows | filtered | Extra                                 |
++----+-------------+---------+------------+------+---------------+------------+---------+-------+------+----------+---------------------------------------+
+|  1 | SIMPLE      | tickets | NULL       | ref  | idx_status    | idx_status | 1       | const |  800 |   100.00 | Using index condition; Using filesort |
++----+-------------+---------+------------+------+---------------+------------+---------+-------+------+----------+---------------------------------------+
++----+-------------+---------+------------+------+---------------+------+---------+------+------+----------+-----------------------------+
+| id | select_type | table   | partitions | type | possible_keys | key  | key_len | ref  | rows | filtered | Extra                       |
++----+-------------+---------+------------+------+---------------+------+---------+------+------+----------+-----------------------------+
+|  1 | SIMPLE      | tickets | NULL       | ALL  | NULL          | NULL | NULL    | NULL | 9942 |    33.33 | Using where; Using filesort |
++----+-------------+---------+------------+------+---------------+------+---------+------+------+----------+-----------------------------+
+```
+
+`EXPLAIN` ПІСЛЯ створення композитних індексів `idx_tickets_status_created_at (status, created_at, id)` та `idx_tickets_priority_created_at (priority, created_at, id)` (`Using filesort` і повне сканування `ALL` повністю усунуто, оптимізатор обирає обидва нові індекси через `Backward index scan`):
+```text
++----+-------------+---------+------------+------+------------------------------------------+-------------------------------+---------+-------+------+----------+----------------------------------+
+| id | select_type | table   | partitions | type | possible_keys                            | key                           | key_len | ref   | rows | filtered | Extra                            |
++----+-------------+---------+------------+------+------------------------------------------+-------------------------------+---------+-------+------+----------+----------------------------------+
+|  1 | SIMPLE      | tickets | NULL       | ref  | idx_status,idx_tickets_status_created_at | idx_tickets_status_created_at | 1       | const |  800 |   100.00 | Using where; Backward index scan |
++----+-------------+---------+------------+------+------------------------------------------+-------------------------------+---------+-------+------+----------+----------------------------------+
++----+-------------+---------+------------+------+---------------------------------+---------------------------------+---------+-------+------+----------+----------------------------------+
+| id | select_type | table   | partitions | type | possible_keys                   | key                             | key_len | ref   | rows | filtered | Extra                            |
++----+-------------+---------+------------+------+---------------------------------+---------------------------------+---------+-------+------+----------+----------------------------------+
+|  1 | SIMPLE      | tickets | NULL       | ref  | idx_tickets_priority_created_at | idx_tickets_priority_created_at | 1       | const | 1000 |   100.00 | Using where; Backward index scan |
++----+-------------+---------+------------+------+---------------------------------+---------------------------------+---------+-------+------+----------+----------------------------------+
 ```
 
 ---
 
-- Час / RPS до (`Document Length: 34881 bytes`): **317.38 req/s**, **~63.015 ms**
-- Час / RPS після (`Document Length: 34881 bytes`): **893.40 req/s**, **~22.387 ms**
+- Час / RPS до (`Document Length: 279125 bytes`, 800 відкритих із 10 000): **385.57 req/s**, **51.871 ms** (p95: **77 ms**, max: **102 ms**)
+- Час / RPS після (`Document Length: 279125 bytes`, 800 відкритих із 10 000): **512.33 req/s**, **39.037 ms** (p95: **42 ms**, max: **48 ms**)
 
-### Висновок: 
-Проведені заміри на однаковому наборі даних (105 відкритих тікетів, `Document Length: 34881 bytes`) підтвердили ефективність оптимізації: усунення проблеми N+1 через `LEFT JOIN` скоротило кількість SQL-запитів зі **106 до 1** (час вибірки знизився з 38.51 мс до 6.08 мс), додавання композитного індексу `idx_tickets_status_id` та покриваючого індексу `idx_tickets_priority` усунуло повне сканування (`ALL` + `Using temporary`) в `EXPLAIN`, а кешування виключно `HelpDesk::openTickets()` звело запити до БД при повторних зверненнях до **0** і збільшило пропускну здатність API під навантаженням у **2.8×** (з **317.38** до **893.40 req/s**).
+### Висновок:
+Проведені заміри на єдиному відтворюваному наборі даних із `seed.php` (10 000 тікетів, 800 відкритих, `Document Length: 279125 bytes`) підтвердили ефективність оптимізації: додавання композитних індексів `idx_tickets_status_created_at` та `idx_tickets_priority_created_at` (зі збереженням базового `idx_status` із `tickets.sql`) повністю усунуло `Using filesort` і повне сканування `ALL` (9 942 → 1 000 рядків) у планах `EXPLAIN`, файлове кешування `HelpDesk::openTickets()` скоротило кількість SQL-запитів при повторних зверненнях з **1 до 0** та прискорило відповідь API на одиночному запиті у **3.79×** (з **24.4 мс** до **6.43 мс** за `X-Debug-Time-ms`), а під навантаженням ApacheBench (`-n 200 -c 20`) пропускна здатність зросла на **32.9%** — з **385.57** до **512.33 req/s** (середній час відповіді знизився на **24.7%**, з **51.871 мс** до **39.037 мс**, а пікова затримка — у **2.1×**, зі 102 мс до 48 мс).

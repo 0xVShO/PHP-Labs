@@ -1,15 +1,26 @@
 <?php
 ini_set('display_errors', '0');
 
-$dsn = 'mysql:host=db;dbname=php_workshop_db;charset=utf8mb4';
+$host = getenv('DB_HOST') ?: 'db';$dbName = getenv('DB_NAME') ?: 'php_workshop_db';
+$user = getenv('DB_USER') ?: 'root';$pass = getenv('DB_PASS') ?: 'root_password';
+
+$dsn = "mysql:host={$host};dbname={$dbName};charset=utf8mb4";
 
 try {
-    $pdo = new PDO($dsn, 'root', 'root_password', [
+    $pdo = new PDO($dsn, $user,$pass, [
         PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION,
         PDO::ATTR_DEFAULT_FETCH_MODE => PDO::FETCH_ASSOC,
+        PDO::ATTR_EMULATE_PREPARES => false,
+        PDO::MYSQL_ATTR_FOUND_ROWS => true,
     ]);
 } catch (PDOException $e) {
     error_log('DB Connection Error: ' . $e->getMessage());
+
+    if (PHP_SAPI === 'cli') {
+        fwrite(STDERR, "Помилка підключення до бази даних: " . $e->getMessage() . PHP_EOL);
+        exit(1);
+    }
+
     if (!headers_sent()) {
         header('Content-Type: application/json; charset=utf-8');
     }
