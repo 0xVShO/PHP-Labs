@@ -1,57 +1,96 @@
 <?php
 ini_set('display_errors', '0');
+
+require_once __DIR__ . '/auth.php';
+sendSecurityHeaders(false);
 header('Content-Type: application/json; charset=utf-8');
+startSecureSession();
 
-session_start();
 $startTime = microtime(true);
-$startMemory = memory_get_peak_usage(true);
-$sqlQueryCount = 0;
+$startMemory = memory_get_usage(false);
 
-function executeQuery(PDO $pdo, string $sql, array $params = []): PDOStatement {
-    global $sqlQueryCount;
-    $sqlQueryCount++;
-    $stmt = $pdo->prepare($sql);
-    $stmt->execute($params);
-    return $stmt;
-}
+require_once __DIR__ . '/db.php';
+require_once __DIR__ . '/lib/functions.php';
+require_once __DIR__ . '/classes/Ticket.php';
+require_once __DIR__ . '/classes/UrgentTicket.php';
+require_once __DIR__ . '/classes/HelpDesk.php';
 
-function ticketExists(PDO $pdo, int $id): bool {
-    $stmt = executeQuery($pdo, "SELECT 1 FROM tickets WHERE id = :id", [':id' => $id]);
-    return (bool)$stmt->fetchColumn();
-}
-
-function requireStatusChangePermission(): void {
-    $role = $_SESSION['role'] ?? null;
-    if (!is_string($role) || !in_array($role, ['support', 'admin'], true)) {
-        http_response_code(403);
-        echo json_encode(
-            ['success' => false, 'error' => 'Відмовлено в доступі: недостатньо прав для зміни статусу тікета.'],
-            JSON_UNESCAPED_UNICODE
-        );
-        exit;
-    }
-}
-
-require_once './db.php';
-require_once './lib/functions.php';
-require_once './classes/Ticket.php';
-require_once './classes/UrgentTicket.php';
-require_once './classes/HelpDesk.php';
-
-function sendDebugHeaders(string $source): void {
-    global $startTime, $startMemory, $sqlQueryCount;
+function sendDebugHeaders(string $source, int $sqlQueryCount): void {
+    global $startTime, $startMemory;
     $timeMs = round((microtime(true) - $startTime) * 1000, 2);
-    $memKb = round((memory_get_peak_usage(true) - $startMemory) / 1024, 2);
-    header("X-Debug-Source: $source");
-    header("X-Debug-Time-ms: $timeMs");
-    header("X-Debug-Memory-kb: $memKb");
-    header("X-Debug-SQL-Queries: $sqlQueryCount");
+    $peakDelta = max(0, memory_get_peak_usage(false) - $startMemory);
+    $memKb = round($peakDelta / 1024, 2);
+
+    header("X-Debug-Source: {$source}");
+    header("X-Debug-Time-ms: {$timeMs}");
+    header("X-Debug-Memory-kb: {$memKb}");
+    header("X-Debug-SQL-Queries: {$sqlQueryCount}");
 }
 
-$method = $_SERVER['REQUEST_METHOD'];
-$resource = $_GET['resource'] ?? null;
-$rawId = $_GET['id'] ?? $_POST['ticket_id'] ?? null;
-$action = $_GET['action'] ?? $_POST['action'] ?? null;
+function parsePositiveInt(mixed $value): int {
+    if (!is_scalar($value)) {
+        return 0;
+    }
+    $filtered = filter_var($value, FILTER_VALIDATE_INT, ['options' => ['min_range' => 1]]);
+    return $filtered === false ? 0 : (int)$filtered;
+}
+
+function validateTicketInput(array $post): array {
+    $subjectRaw = $post['subject'] ?? '';
+    $descriptionRaw = $post['description'] ?? '';
+    $priorityRaw = $post['priority'] ?? '';
+    $slaRaw = $post['sla_hours'] ?? null;
+
+    if (!is_string($subjectRaw) || !is_string($descriptionRaw) || !is_string($priorityRaw)) {
+        return ['errors' => ['Некоректний формат даних.']];
+    }
+
+    // Зберігаємо сирі дані в БД; екранування виконується при виводі в HTML
+    $subject = trim($subjectRaw);
+    $description = trim($descriptionRaw);
+    $priority = $priorityRaw;
+
+    $errors = [];
+    if (mb_strlen($subject) < 3 || mb_strlen($subject) > 255) {
+        $errors[] = 'Назва має бути від 3 до 255 символів.';
+    }
+    if (mb_strlen($description) < 15 || mb_strlen($description) > 500) {
+        $errors[] = 'Опис має бути від 15 до 500 символів.';
+    }
+    if (!in_array($priority, ['high', 'medium', 'low'], true)) {
+        $errors[] = 'Недопустимий рівень пріоритету.';
+    }
+
+    $slaHours = null;
+    if ($priority === 'high') {
+        if ($slaRaw === null || $slaRaw === '') {
+            $slaHours = 24;
+        } elseif (!is_scalar($slaRaw)) {
+            $errors[] = 'SLA має бути цілим числом від 1 до 72 годин.';
+        } else {
+            $parsedSla = filter_var($slaRaw, FILTER_VALIDATE_INT, [
+                'options' => ['min_range' => 1, 'max_range' => 72],
+            ]);
+            if ($parsedSla === false) {
+                $errors[] = 'SLA має бути в межах від 1 до 72 годин.';
+            } else {
+                $slaHours = (int)$parsedSla;
+            }
+        }
+    }
+
+    return [
+        'errors' => $errors,
+        'subject' => $subject,
+        'description' => $description,
+        'priority' => $priority,
+        'sla_hours' => $slaHours,
+        'is_urgent' => $priority === 'high' ? 1 : 0,
+    ];
+}
+
+$method = $_SERVER['REQUEST_METHOD'] ?? 'GET';
+$resource = isset($_GET['resource']) && is_string($_GET['resource']) ? $_GET['resource'] : null;
 
 if ($resource !== 'tickets') {
     http_response_code(404);
@@ -59,155 +98,131 @@ if ($resource !== 'tickets') {
     exit;
 }
 
-if ($rawId !== null && !is_scalar($rawId)) {
-    http_response_code(400);
-    echo json_encode(['success' => false, 'error' => 'Некоректний ID.'], JSON_UNESCAPED_UNICODE);
-    exit;
-}
-
-if ($action !== null && !is_string($action)) {
-    http_response_code(400);
-    echo json_encode(['success' => false, 'error' => 'Некоректний параметр action.'], JSON_UNESCAPED_UNICODE);
-    exit;
-}
-
-$id = $rawId;
-$cacheFile = sys_get_temp_dir() . '/cw8_cache_tickets.json';
-$cacheTTL = 60;
+$nowTs = time();
+$formatTicket = static function (Ticket $t) use ($nowTs): array {
+    return [
+        'id' => $t->getId(),
+        'subject' => $t->getSubject(),
+        'priority' => $t->getPriority(),
+        'status' => $t->getStatus(),
+        'description' => $t->getDescription(),
+        'is_urgent' => $t instanceof UrgentTicket,
+        'sla_hours' => $t instanceof UrgentTicket ? $t->getSlaHours() : null,
+        'created_at' => $t->getCreatedAt()->format('Y-m-d H:i:s'),
+        'is_overdue' => isOverdue($t, $nowTs),
+    ];
+};
 
 try {
+    $manager = new HelpDesk($pdo);
+
     if ($method === 'GET') {
-        if ($id !== null && $id !== '') {
-            $ticketId = (int)$id;
+        if (array_key_exists('id', $_GET)) {
+            $ticketId = parsePositiveInt($_GET['id']);
             if ($ticketId <= 0) {
                 http_response_code(400);
                 echo json_encode(['success' => false, 'error' => 'Некоректний ID.'], JSON_UNESCAPED_UNICODE);
                 exit;
             }
 
-            $stmt = executeQuery(
-                $pdo,
-                "SELECT id, subject, description, priority, sla_hours, status, created_at FROM tickets WHERE id = :id",
-                [':id' => $ticketId]
-            );
-            $ticket = $stmt->fetch(PDO::FETCH_ASSOC);
+            $ticket = $manager->findById($ticketId);
+            sendDebugHeaders($manager->getLastSource(), $manager->getQueryCount());
 
-            sendDebugHeaders('database');
             if ($ticket) {
-                echo json_encode($ticket, JSON_UNESCAPED_UNICODE);
+                http_response_code(200);
+                echo json_encode($formatTicket($ticket), JSON_UNESCAPED_UNICODE);
             } else {
                 http_response_code(404);
                 echo json_encode(['success' => false, 'error' => 'Тікет не знайдено.'], JSON_UNESCAPED_UNICODE);
             }
-        } else {
-            $statusFilter = $_GET['status'] ?? '';
-
-            if (!is_string($statusFilter) || mb_strlen($statusFilter) > 50) {
-                http_response_code(400);
-                echo json_encode(['success' => false, 'error' => 'Некоректний параметр status.'], JSON_UNESCAPED_UNICODE);
-                exit;
-            }
-
-            $cacheKey = $statusFilter !== '' ? $statusFilter : 'all';
-
-            if (is_file($cacheFile) && (time() - filemtime($cacheFile)) < $cacheTTL) {
-                $rawCache = @file_get_contents($cacheFile);
-                $cacheData = $rawCache !== false ? json_decode($rawCache, true) : null;
-                if (is_array($cacheData) && isset($cacheData[$cacheKey])) {
-                    sendDebugHeaders('cache');
-                    http_response_code(200);
-                    echo json_encode($cacheData[$cacheKey], JSON_UNESCAPED_UNICODE);
-                    exit;
-                }
-            }
-
-            $sql = "SELECT t.*, pc.priority_count 
-                    FROM tickets t
-                    LEFT JOIN (
-                        SELECT priority, COUNT(*) AS priority_count 
-                        FROM tickets 
-                        GROUP BY priority
-                    ) pc ON t.priority = pc.priority";
-
-            $params = [];
-            if ($statusFilter !== '') {
-                $sql .= " WHERE t.status = :status";
-                $params[':status'] = $statusFilter;
-            }
-            $sql .= " ORDER BY t.id DESC";
-
-            $stmt = executeQuery($pdo, $sql, $params);
-            $ticketsRaw = $stmt->fetchAll(PDO::FETCH_ASSOC);
-
-            $response = array_map(function (array $row): array {
-                $isUrgent = ($row['priority'] === 'high');
-                $isOverdue = false;
-                if ($isUrgent && !empty($row['sla_hours'])) {
-                    $createdAt = new DateTime($row['created_at']);
-                    $limit = clone $createdAt;
-                    $limit->modify("+{$row['sla_hours']} hours");
-                    $isOverdue = (new DateTime()) > $limit;
-                }
-                return [
-                    'id' => (int)$row['id'],
-                    'subject' => $row['subject'],
-                    'priority' => $row['priority'],
-                    'status' => $row['status'],
-                    'description' => $row['description'],
-                    'is_urgent' => $isUrgent,
-                    'sla_hours' => $row['sla_hours'] !== null ? (int)$row['sla_hours'] : null,
-                    'created_at' => $row['created_at'],
-                    'is_overdue' => $isOverdue,
-                    'priority_count' => $row['priority_count'] !== null ? (int)$row['priority_count'] : null,
-                ];
-            }, $ticketsRaw);
-
-            $existingCache = is_file($cacheFile) ? json_decode((string)@file_get_contents($cacheFile), true) : [];
-            if (!is_array($existingCache)) {
-                $existingCache = [];
-            }
-            $existingCache[$cacheKey] = $response;
-            @file_put_contents($cacheFile, json_encode($existingCache, JSON_UNESCAPED_UNICODE), LOCK_EX);
-
-            sendDebugHeaders('database');
-            http_response_code(200);
-            echo json_encode($response, JSON_UNESCAPED_UNICODE);
-        }
-    } elseif ($method === 'POST') {
-        $submittedToken = $_POST['csrf_token'] ?? '';
-        if (!is_string($submittedToken) || $submittedToken === '' || !hash_equals($_SESSION['csrf_token'] ?? '', $submittedToken)) {
-            http_response_code(403);
-            echo json_encode(['success' => false, 'error' => 'Відмовлено в доступі: недійсний CSRF-токен.'], JSON_UNESCAPED_UNICODE);
             exit;
         }
 
-        if ($action === 'close') {
-            requireStatusChangePermission();
+        $statusFilter = $_GET['status'] ?? '';
+        if (!is_string($statusFilter) || mb_strlen($statusFilter) > 50) {
+            http_response_code(400);
+            echo json_encode(['success' => false, 'error' => 'Некоректний параметр status.'], JSON_UNESCAPED_UNICODE);
+            exit;
+        }
 
-            $ticketId = (int)$id;
+        $priorityFilter = $_GET['priority'] ?? '';
+        if (!is_string($priorityFilter) || mb_strlen($priorityFilter) > 20) {
+            http_response_code(400);
+            echo json_encode(['success' => false, 'error' => 'Некоректний параметр priority.'], JSON_UNESCAPED_UNICODE);
+            exit;
+        }
+
+        $statusFilter = trim($statusFilter);
+        $priorityFilter = trim($priorityFilter);
+
+        if ($statusFilter !== '') {
+            $tickets = $manager->searchByStatus($statusFilter);
+        } elseif ($priorityFilter !== '') {
+            if (!in_array($priorityFilter, ['high', 'medium', 'low'], true)) {
+                http_response_code(400);
+                echo json_encode(['success' => false, 'error' => 'Недопустимий рівень пріоритету.'], JSON_UNESCAPED_UNICODE);
+                exit;
+            }
+            $tickets = $manager->findByPriority($priorityFilter);
+        } else {
+            $tickets = $manager->getAllTickets();
+        }
+
+        $response = array_map($formatTicket, $tickets);
+        sendDebugHeaders($manager->getLastSource(), $manager->getQueryCount());
+        http_response_code(200);
+        echo json_encode($response, JSON_UNESCAPED_UNICODE);
+    } elseif ($method === 'POST') {
+        if (!verifyCsrfToken()) {
+            http_response_code(403);
+            echo json_encode(
+                ['success' => false, 'error' => 'Відмовлено в доступі: недійсний CSRF-токен.'],
+                JSON_UNESCAPED_UNICODE
+            );
+            exit;
+        }
+
+        // Усі POST-операції вимагають автентифікації (гість отримує 401)
+        requireAuthenticatedJson();
+
+        // Для POST беремо action і ticket_id виключно з тіла запиту (захист від підміни через query string)
+        $rawAction = $_POST['action'] ?? null;
+        if ($rawAction !== null && !is_string($rawAction)) {
+            http_response_code(400);
+            echo json_encode(['success' => false, 'error' => 'Некоректний параметр action.'], JSON_UNESCAPED_UNICODE);
+            exit;
+        }
+        $action = $rawAction;
+        $rawId = $_POST['ticket_id'] ?? null;
+
+        if ($action === 'close') {
+            requireRoleJson(
+                ['support', 'admin'],
+                'Відмовлено в доступі: закривати тікети можуть лише оператори підтримки.'
+            );
+
+            $ticketId = parsePositiveInt($rawId);
             if ($ticketId <= 0) {
                 http_response_code(400);
                 echo json_encode(['success' => false, 'error' => 'Некоректний ID.'], JSON_UNESCAPED_UNICODE);
                 exit;
             }
 
-            if (!ticketExists($pdo, $ticketId)) {
+            if (!$manager->updateStatus($ticketId, 'closed')) {
                 http_response_code(404);
                 echo json_encode(['success' => false, 'error' => 'Тікет не знайдено.'], JSON_UNESCAPED_UNICODE);
                 exit;
-            }
-
-            executeQuery($pdo, "UPDATE tickets SET status = 'closed' WHERE id = :id", [':id' => $ticketId]);
-            if (is_file($cacheFile)) {
-                @unlink($cacheFile);
             }
 
             http_response_code(200);
             echo json_encode(['success' => true], JSON_UNESCAPED_UNICODE);
         } elseif ($action === 'update_status') {
-            requireStatusChangePermission();
+            requireRoleJson(
+                ['support', 'admin'],
+                'Відмовлено в доступі: змінювати статус тікета можуть лише оператори підтримки.'
+            );
 
-            $ticketId = (int)$id;
+            $ticketId = parsePositiveInt($rawId);
             $newStatus = $_POST['status'] ?? '';
 
             if ($ticketId <= 0 || !is_string($newStatus) || !in_array($newStatus, ['open', 'in_progress', 'closed'], true)) {
@@ -216,45 +231,27 @@ try {
                 exit;
             }
 
-            if (!ticketExists($pdo, $ticketId)) {
+            if (!$manager->updateStatus($ticketId, $newStatus)) {
                 http_response_code(404);
                 echo json_encode(['success' => false, 'error' => 'Тікет не знайдено.'], JSON_UNESCAPED_UNICODE);
                 exit;
             }
 
-            executeQuery($pdo, "UPDATE tickets SET status = :status WHERE id = :id", [':status' => $newStatus, ':id' => $ticketId]);
-            if (is_file($cacheFile)) {
-                @unlink($cacheFile);
-            }
-
             http_response_code(200);
             echo json_encode(['success' => true], JSON_UNESCAPED_UNICODE);
         } elseif ($action === 'update') {
-            $ticketId = (int)$id;
-            $subjectRaw = $_POST['subject'] ?? '';
-            $descriptionRaw = $_POST['description'] ?? '';
-            $priorityRaw = $_POST['priority'] ?? '';
+            requireRoleJson(
+                ['support', 'admin'],
+                'Відмовлено в доступі: редагувати тікети можуть лише оператори підтримки.'
+            );
 
-            if (!is_string($subjectRaw) || !is_string($descriptionRaw) || !is_string($priorityRaw)) {
-                http_response_code(400);
-                echo json_encode(['success' => false, 'errors' => ['Некоректний формат даних.']], JSON_UNESCAPED_UNICODE);
-                exit;
+            $ticketId = parsePositiveInt($rawId);
+            $validated = validateTicketInput($_POST);
+            $errors = $validated['errors'];
+
+            if ($ticketId <= 0) {
+                array_unshift($errors, 'Помилка ідентифікації тікета.');
             }
-
-            // Зберігаємо сирі дані в БД; екранування виконується при виводі в HTML
-            $subject = trim($subjectRaw);
-            $description = trim($descriptionRaw);
-            $priority = $priorityRaw;
-            $slaHours = isset($_POST['sla_hours']) ? (int)$_POST['sla_hours'] : 24;
-            $isUrgent = ($priority === 'high') ? 1 : 0;
-            $sla = ($priority === 'high') ? $slaHours : null;
-
-            $errors = [];
-            if ($ticketId <= 0) $errors[] = "Помилка ідентифікації тікета.";
-            if (mb_strlen($subject) < 3 || mb_strlen($subject) > 255) $errors[] = "Назва має бути від 3 до 255 символів.";
-            if (mb_strlen($description) < 15 || mb_strlen($description) > 500) $errors[] = "Опис має бути від 15 до 500 символів.";
-            if (!in_array($priority, ['high', 'medium', 'low'], true)) $errors[] = "Недопустимий рівень пріоритету.";
-            if ($priority === 'high' && ($slaHours < 1 || $slaHours > 72)) $errors[] = "SLA має бути в межах від 1 до 72 годин.";
 
             if (!empty($errors)) {
                 http_response_code(400);
@@ -262,96 +259,81 @@ try {
                 exit;
             }
 
-            if (!ticketExists($pdo, $ticketId)) {
+            if (!$manager->updateTicket(
+                $ticketId,
+                $validated['subject'],
+                $validated['description'],
+                $validated['priority'],
+                $validated['is_urgent'],
+                $validated['sla_hours']
+            )) {
                 http_response_code(404);
                 echo json_encode(['success' => false, 'error' => 'Тікет не знайдено.'], JSON_UNESCAPED_UNICODE);
                 exit;
             }
 
-            executeQuery(
-                $pdo,
-                "UPDATE tickets SET subject = :sub, description = :desc, priority = :pri, is_urgent = :is_urg, sla_hours = :sla WHERE id = :id",
-                [
-                    ':sub' => $subject,
-                    ':desc' => $description,
-                    ':pri' => $priority,
-                    ':is_urg' => $isUrgent,
-                    ':sla' => $sla,
-                    ':id' => $ticketId
-                ]
-            );
-            if (is_file($cacheFile)) {
-                @unlink($cacheFile);
-            }
-
             http_response_code(200);
             echo json_encode(['success' => true], JSON_UNESCAPED_UNICODE);
         } elseif ($action === 'delete') {
-            $ticketId = (int)$id;
+            requireRoleJson(
+                ['support', 'admin'],
+                'Відмовлено в доступі: видаляти тікети можуть лише оператори підтримки.'
+            );
 
+            $ticketId = parsePositiveInt($rawId);
             if ($ticketId <= 0) {
                 http_response_code(400);
                 echo json_encode(['success' => false, 'error' => 'Некоректний ID тікета.'], JSON_UNESCAPED_UNICODE);
                 exit;
             }
 
-            $stmt = executeQuery($pdo, "DELETE FROM tickets WHERE id = :id", [':id' => $ticketId]);
-            if ($stmt->rowCount() === 0) {
+            if (!$manager->deleteTicket($ticketId)) {
                 http_response_code(404);
                 echo json_encode(['success' => false, 'error' => 'Тікет не знайдено.'], JSON_UNESCAPED_UNICODE);
                 exit;
             }
 
-            if (is_file($cacheFile)) {
-                @unlink($cacheFile);
-            }
-
             http_response_code(200);
             echo json_encode(['success' => true], JSON_UNESCAPED_UNICODE);
         } elseif ($action === null || $action === '') {
-            $manager = new HelpDesk($pdo);
+            requireRoleJson(
+                ['user', 'support', 'admin'],
+                'Відмовлено в доступі: недостатньо прав для створення тікета.'
+            );
 
-            $subjectRaw = $_POST['subject'] ?? '';
-            $descriptionRaw = $_POST['description'] ?? '';
-            $priorityRaw = $_POST['priority'] ?? '';
-
-            if (!is_string($subjectRaw) || !is_string($descriptionRaw) || !is_string($priorityRaw)) {
+            $validated = validateTicketInput($_POST);
+            if (!empty($validated['errors'])) {
                 http_response_code(400);
-                echo json_encode(['success' => false, 'errors' => ['Некоректний формат даних.']], JSON_UNESCAPED_UNICODE);
+                echo json_encode(['success' => false, 'errors' => $validated['errors']], JSON_UNESCAPED_UNICODE);
                 exit;
             }
 
-            // Зберігаємо сирі дані в БД; екранування виконується при виводі в HTML
-            $subject = trim($subjectRaw);
-            $description = trim($descriptionRaw);
-            $priority = $priorityRaw;
-            $slaHours = isset($_POST['sla_hours']) ? (int)$_POST['sla_hours'] : 24;
-
-            $errors = [];
-            if (mb_strlen($subject) < 3 || mb_strlen($subject) > 255) $errors[] = "Назва має бути від 3 до 255 символів.";
-            if (mb_strlen($description) < 15 || mb_strlen($description) > 500) $errors[] = "Опис має бути від 15 до 500 символів.";
-            if (!in_array($priority, ['high', 'medium', 'low'], true)) $errors[] = "Недопустимий рівень пріоритету.";
-            if ($priority === 'high' && ($slaHours < 1 || $slaHours > 72)) $errors[] = "SLA має бути в межах від 1 до 72 годин.";
-
-            if (!empty($errors)) {
-                http_response_code(400);
-                echo json_encode(['success' => false, 'errors' => $errors], JSON_UNESCAPED_UNICODE);
-                exit;
-            }
-
-            if ($priority === 'high') {
-                $ticket = new UrgentTicket($subject, $priority, 'open', $description, $slaHours, 'now');
+            if ($validated['priority'] === 'high') {
+                $ticket = new UrgentTicket(
+                    $validated['subject'],
+                    $validated['priority'],
+                    'open',
+                    $validated['description'],
+                    $validated['sla_hours'],
+                    'now'
+                );
             } else {
-                $ticket = new Ticket($subject, $priority, 'open', $description, 'now');
+                $ticket = new Ticket(
+                    $validated['subject'],
+                    $validated['priority'],
+                    'open',
+                    $validated['description'],
+                    'now'
+                );
             }
 
-            $manager->addTicket($ticket);
-            if (is_file($cacheFile)) {
-                @unlink($cacheFile);
-            }
+            $createdId = $manager->addTicket($ticket);
 
             http_response_code(201);
-            echo json_encode(['success' => true, 'message' => 'Тікет успішно створено!'], JSON_UNESCAPED_UNICODE);
+            echo json_encode(
+                ['success' => true, 'id' => $createdId, 'message' => 'Тікет успішно створено!'],
+                JSON_UNESCAPED_UNICODE
+            );
         } else {
             http_response_code(400);
             echo json_encode(['success' => false, 'error' => 'Невідома дія.'], JSON_UNESCAPED_UNICODE);
@@ -361,7 +343,10 @@ try {
         echo json_encode(['success' => false, 'error' => 'Метод не дозволено.'], JSON_UNESCAPED_UNICODE);
     }
 } catch (Throwable $e) {
-    error_log("Критична помилка API: " . $e->getMessage());
+    error_log('Критична помилка API: ' . $e->getMessage());
     http_response_code(500);
-    echo json_encode(['success' => false, 'error' => 'Внутрішня помилка сервера. Спробуйте пізніше. Деталі записані в лог.'], JSON_UNESCAPED_UNICODE);
+    echo json_encode(
+        ['success' => false, 'error' => 'Внутрішня помилка сервера. Спробуйте пізніше. Деталі записані в лог.'],
+        JSON_UNESCAPED_UNICODE
+    );
 }

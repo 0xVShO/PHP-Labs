@@ -1,12 +1,20 @@
 <?php
-require_once 'Ticket.php';
+require_once __DIR__ . '/Ticket.php';
 
 class UrgentTicket extends Ticket {
     protected int $slaHours;
 
-    public function __construct(string $subject, string $priority, string $status, string $description, int $slaHours, string $createdAt = 'now', ?int $id = null) {
+    public function __construct(
+        string $subject,
+        string $priority,
+        string $status,
+        string $description,
+        int $slaHours,
+        string $createdAt = 'now',
+        ?int $id = null
+    ) {
         parent::__construct($subject, $priority, $status, $description, $createdAt, $id);
-        $this->slaHours = $slaHours;
+        $this->slaHours = max(1, $slaHours);
     }
 
     public function getInfo(): string {
@@ -17,4 +25,3 @@ class UrgentTicket extends Ticket {
         return $this->slaHours;
     }
 }
-?>
